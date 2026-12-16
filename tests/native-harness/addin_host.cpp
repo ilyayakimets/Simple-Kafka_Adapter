@@ -341,7 +341,9 @@ Value AddIn::call(const std::string& name, const std::vector<Value>& args)
 		else
 		{
 			std::memset(&p, 0, sizeof(p));
-			if (!component->GetParamDefValue(method, i, &p))
+			// The platform treats an empty (Undefined) default as no default: the call fails with
+			// "Недостаточно фактических параметров", so the harness does the same
+			if (!component->GetParamDefValue(method, i, &p) || p.vt == VTYPE_EMPTY)
 			{
 				for (auto& q : params) freeVariant(q);
 				throw std::runtime_error(name + ": no value for parameter " + std::to_string(i));

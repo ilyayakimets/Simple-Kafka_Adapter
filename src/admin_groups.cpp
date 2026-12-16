@@ -680,8 +680,23 @@ bool SimpleKafka1C::deleteConsumerGroup(const variant_t& brokers, const variant_
 	return success;
 }
 
+// FORK: reset-offsets-by-number — docs/FORK_DIVERGENCE.md#reset-offsets-by-number
+// A number in ResetConsumerGroupOffsets is an offset, as in 1.9.x (upstream 1.9.4 made it a timestamp under the same
+// name, which would silently move existing callers). Reset by time is a separate method.
 bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const variant_t& groupId,
                                                const variant_t& topicName, const variant_t& resetTo)
+{
+	return resetGroupOffsets(brokers, groupId, topicName, resetTo, false);
+}
+
+bool SimpleKafka1C::resetConsumerGroupOffsetsToTimestamp(const variant_t& brokers, const variant_t& groupId,
+                                                         const variant_t& topicName, const variant_t& timestamp)
+{
+	return resetGroupOffsets(brokers, groupId, topicName, timestamp, true);
+}
+
+bool SimpleKafka1C::resetGroupOffsets(const variant_t& brokers, const variant_t& groupId,
+                                      const variant_t& topicName, const variant_t& resetTo, bool timestampMode)
 {
 	if (!hConsumer)
 	{
@@ -702,50 +717,56 @@ bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const va
 		if (std::holds_alternative<std::string>(brokers))
 			tBrokers = std::get<std::string>(brokers);
 
-		// resetTo is documented as a string, but 1C may also pass a number for
-		// the timestamp form, so both are accepted here.
+		// A number (or a numeric string) is a timestamp in milliseconds in timestampMode, otherwise an absolute
+		// offset; 'earliest' and 'latest' are accepted only without timestampMode.
 		std::string tResetTo;
-		int64_t tTimestamp = 0;
-		bool byTimestamp = false;
+		int64_t tValue = 0;
+		bool numeric = false;
+		const char* what = timestampMode ? "timestamp" : "resetTo";
 
 		if (std::holds_alternative<std::string>(resetTo))
 		{
 			tResetTo = std::get<std::string>(resetTo);
+			if (timestampMode || (tResetTo != "earliest" && tResetTo != "latest"))
+			{
+				try
+				{
+					size_t parsedTo = 0;
+					tValue = std::stoll(tResetTo, &parsedTo);
+					if (parsedTo != tResetTo.size())
+						throw std::invalid_argument("trailing characters");
+				}
+				catch (...)
+				{
+					msg_err = timestampMode
+						? "Invalid timestamp value. Use a number of milliseconds since epoch"
+						: "Invalid resetTo value. Use 'earliest', 'latest', or an offset";
+					return false;
+				}
+				numeric = true;
+			}
 		}
 		else
 		{
 			std::string convErr;
-			if (!variantToTimestampMs(resetTo, tTimestamp, convErr))
+			const bool ok = timestampMode ? variantToTimestampMs(resetTo, tValue, convErr)
+			                              : variantToInt64(resetTo, tValue, convErr);
+			if (!ok)
 			{
-				msg_err = "resetConsumerGroupOffsets: resetTo - " + convErr;
+				msg_err = std::string("resetConsumerGroupOffsets: ") + what + " - " + convErr;
 				return false;
 			}
-			byTimestamp = true;
+			numeric = true;
 		}
 
-		if (!byTimestamp && tResetTo != "earliest" && tResetTo != "latest")
+		if (numeric && tValue < 0)
 		{
-			// Numeric value: a timestamp in milliseconds since epoch, not an offset
-			try
-			{
-				size_t parsedTo = 0;
-				tTimestamp = std::stoll(tResetTo, &parsedTo);
-				if (parsedTo != tResetTo.size())
-					throw std::invalid_argument("trailing characters");
-			}
-			catch (...)
-			{
-				msg_err = "Invalid resetTo value. Use 'earliest', 'latest', or a timestamp in milliseconds";
-				return false;
-			}
-			byTimestamp = true;
-		}
-
-		if (byTimestamp && tTimestamp < 0)
-		{
-			msg_err = "Timestamp must be a non-negative number of milliseconds since epoch";
+			msg_err = timestampMode ? "Timestamp must be a non-negative number of milliseconds since epoch"
+			                        : "Offset must be a non-negative number";
 			return false;
 		}
+		const bool byTimestamp = timestampMode;
+		const int64_t tTimestamp = tValue;
 
 		// Argument validation
 		if (!tBrokers.empty() && !isValidBrokerList(tBrokers, msg_err))
@@ -864,6 +885,11 @@ bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const va
 					tp->set_offset(high);
 				}
 			}
+		}
+		else if (numeric)
+		{
+			for (auto* tp : partitions)
+				tp->set_offset(tValue);  // the same offset in every partition, as in 1.9.x
 		}
 		else
 		{

@@ -575,6 +575,8 @@ SimpleKafka1C::SimpleKafka1C()
 	// + consumer group management
 	AddMethod(L"DeleteConsumerGroup", L"УдалитьГруппуКонсьюмеров", this, &SimpleKafka1C::deleteConsumerGroup);
 	AddMethod(L"ResetConsumerGroupOffsets", L"СброситьОфсетыГруппыКонсьюмеров", this, &SimpleKafka1C::resetConsumerGroupOffsets);
+	// FORK: reset-offsets-by-number — docs/FORK_DIVERGENCE.md#reset-offsets-by-number
+	AddMethod(L"ResetConsumerGroupOffsetsToTimestamp", L"СброситьОфсетыГруппыКонсьюмеровКВременнойМетке", this, &SimpleKafka1C::resetConsumerGroupOffsetsToTimestamp);
 	AddMethod(L"GetConsumerGroupList", L"ПолучитьСписокГруппКонсьюмеров", this, &SimpleKafka1C::getConsumerGroupList, { {1, 5000} });
 	AddMethod(L"DescribeConsumerGroup", L"ОписатьГруппуКонсьюмеров", this, &SimpleKafka1C::describeConsumerGroup, { {2, 10000} });
 	// - consumer group management
@@ -623,9 +625,11 @@ SimpleKafka1C::SimpleKafka1C()
 		{ {1, -1}, {3, std::string("")}, {4, std::string("")} });
 	AddMethod(L"SaveAvroFile", L"СохранитьФайлAVRO", this, &SimpleKafka1C::saveAvroFile);
 	AddMethod(L"DecodeAvroMessage", L"ДекодироватьСообщениеAVRO", this, &SimpleKafka1C::decodeAvroMessage,
-		{ {1, std::string("")}, {2, true}, {3, UNDEFINED} });
+		// FORK: base64-default-heuristic — the default must not be Undefined: 1C treats an empty default value as
+		// "no default" and fails a shorter call with "Недостаточно фактических параметров". Any non-Boolean means Auto.
+		{ {1, std::string("")}, {2, true}, {3, std::string("")} });
 	AddMethod(L"GetAvroSchema", L"ПолучитьСхемуAVRO", this, &SimpleKafka1C::getAvroSchema,
-		{ {1, UNDEFINED} });
+		{ {1, std::string("")} });  // FORK: base64-default-heuristic — not Undefined, see DecodeAvroMessage
 
 	// Protobuf
 	AddMethod(L"PutProtoSchema", L"СохранитьСхемуProtobuf", this, &SimpleKafka1C::putProtoSchema);

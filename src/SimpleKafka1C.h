@@ -467,6 +467,8 @@ private:
 	// consumer group management
 	bool deleteConsumerGroup(const variant_t& brokers, const variant_t& groupId);
 	bool resetConsumerGroupOffsets(const variant_t& brokers, const variant_t& groupId, const variant_t& topicName, const variant_t& resetTo);
+	bool resetConsumerGroupOffsetsToTimestamp(const variant_t& brokers, const variant_t& groupId, const variant_t& topicName, const variant_t& timestamp);
+	bool resetGroupOffsets(const variant_t& brokers, const variant_t& groupId, const variant_t& topicName, const variant_t& resetTo, bool timestampMode);
 	std::string getConsumerGroupList(const variant_t& brokers, const variant_t& timeout);
 	std::string describeConsumerGroup(const variant_t& brokers, const variant_t& groupId, const variant_t& timeout);
 

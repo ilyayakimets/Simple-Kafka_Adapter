@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -891,6 +892,110 @@ namespace
 			"FIX-4: обе вернулись к исходным значениям (" + cfg["log.retention.ms"] + ", " + cfg["log.roll.ms"] + ")");
 	}
 
+	// FORK: reset-offsets-by-number (docs/FORK_DIVERGENCE.md#reset-offsets-by-number): a number in
+	// СброситьОфсетыГруппыКонсьюмеров is an offset as in 1.9.x; time goes to СброситьОфсетыГруппыКонсьюмеровКВременнойМетке
+	void forkResetOffsets(Context& ctx)
+	{
+		const std::string topic = uniqueName(ctx, "ro-h");
+		const std::string group = uniqueName(ctx, "cg-ro");
+		createTopic(ctx, topic, 1);
+		produceMessages(ctx, topic, 5, "a", true, 0);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+		const double middle = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count());
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		produceMessages(ctx, topic, 5, "b", true, 0);
+
+		auto reset = [&](const char* method, const Value& to, std::string& error) {
+			AddIn r(*ctx.library);
+			r.call("УстановитьПараметр", {std::string("group.id"), group});
+			ensure(r, r.callBool("ИнициализироватьКонсьюмера", {ctx.brokers}), "ИнициализироватьКонсьюмера для сброса");
+			const bool ok = r.callBool(method, {ctx.brokers, group, topic, to});
+			error = ok ? "" : r.lastError();
+			r.callBool("ОстановитьКонсьюмера");
+			return ok;
+		};
+		// Offset the group continues from: first message read by a new member (latest if nothing is committed)
+		auto firstOffset = [&]() -> int64_t {
+			AddIn c(*ctx.library);
+			c.call("УстановитьПараметр", {std::string("group.id"), group});
+			c.call("УстановитьПараметр", {std::string("auto.offset.reset"), std::string("latest")});
+			ensure(c, c.callBool("ИнициализироватьКонсьюмера", {ctx.brokers}), "ИнициализироватьКонсьюмера");
+			ensure(c, c.callBool("Подписаться", {topic}), "Подписаться");
+			const auto got = consumeRegular(c, 1, 20000);
+			c.callBool("ОстановитьКонсьюмера");
+			return got.empty() ? -1 : got.front().at("offset").to_number<int64_t>();
+		};
+
+		std::string err;
+		bool ok = reset("СброситьОфсетыГруппыКонсьюмеров", std::string("3"), err);
+		check(ok, "строка \"3\" → Истина " + err);
+		int64_t at = firstOffset();
+		check(at == 3, "строка \"3\" — офсет 3, как в 1.9.x (" + std::to_string(at) + ")");
+
+		ok = reset("СброситьОфсетыГруппыКонсьюмеров", 7.0, err);
+		check(ok, "число 7 → Истина " + err);
+		at = firstOffset();
+		check(at == 7, "число 7 — офсет 7 (" + std::to_string(at) + ")");
+
+		ok = reset("СброситьОфсетыГруппыКонсьюмеров", std::string("earliest"), err);
+		check(ok, "earliest → Истина " + err);
+		at = firstOffset();
+		check(at == 0, "earliest — офсет 0 (" + std::to_string(at) + ")");
+
+		ok = reset("СброситьОфсетыГруппыКонсьюмеровКВременнойМетке", middle, err);
+		check(ok, "к метке времени → Истина " + err);
+		at = firstOffset();
+		check(at == 5, "к метке между пачками — офсет 5 (" + std::to_string(at) + ")");
+
+		ok = reset("СброситьОфсетыГруппыКонсьюмеров", std::string("-1"), err);
+		check(!ok && contains(err, "non-negative"), "офсет -1 → Ложь: " + err);
+		ok = reset("СброситьОфсетыГруппыКонсьюмеров", std::string("3x"), err);
+		check(!ok && contains(err, "Invalid resetTo"), "\"3x\" → Ложь: " + err);
+		ok = reset("СброситьОфсетыГруппыКонсьюмеровКВременнойМетке", std::string("earliest"), err);
+		check(!ok && contains(err, "Invalid timestamp"), "метка \"earliest\" → Ложь: " + err);
+	}
+
+	// FORK: base64-default-heuristic — the IsBase64 defaults must be accepted by the platform: calls with fewer
+	// arguments, as 1C code makes them (ДекодироватьСообщениеAVRO(Данные, Схема, Истина)), must work. No broker.
+	void forkAvroDefaults(Context& ctx)
+	{
+		AddIn c(*ctx.library);
+		const std::string schema = R"({"type":"record","name":"T","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"}]})";
+		ensure(c, c.callBool("СохранитьСхемуAVRO", {std::string("t"), schema}), "СохранитьСхемуAVRO");
+		ensure(c, c.callBool("ПреобразоватьВФорматAVRO", {std::string(R"({"id":42,"name":"тест"})"), std::string("t")}), "ПреобразоватьВФорматAVRO");
+		const auto file = std::filesystem::temp_directory_path() / ("sk_avro_" + uniqueName(ctx, "f") + ".avro");
+		ensure(c, c.callBool("СохранитьФайлAVRO", {file.string()}), "СохранитьФайлAVRO");
+		std::ifstream in(file, std::ios::binary);
+		const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		in.close();
+		std::filesystem::remove(file);
+		// The harness passes strings only (no ДвоичныеДанные), so the bytes go as base64 text: the component
+		// recognizes it with the default IsBase64 (Auto), which is the default under test here
+		static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		std::string data;
+		for (size_t i = 0; i < raw.size(); i += 3)
+		{
+			const uint32_t n = (uint32_t(uint8_t(raw[i])) << 16) | (i + 1 < raw.size() ? uint32_t(uint8_t(raw[i + 1])) << 8 : 0)
+				| (i + 2 < raw.size() ? uint8_t(raw[i + 2]) : 0);
+			data += abc[(n >> 18) & 63];
+			data += abc[(n >> 12) & 63];
+			data += i + 1 < raw.size() ? abc[(n >> 6) & 63] : '=';
+			data += i + 2 < raw.size() ? abc[n & 63] : '=';
+		}
+
+		std::string json, error;
+		try { json = c.callString("ДекодироватьСообщениеAVRO", {data}); } catch (const std::exception& e) { error = e.what(); }
+		check(contains(json, "42") && contains(json, "тест"), "ДекодироватьСообщениеAVRO(Данные): " + json + error);
+		json.clear(); error.clear();
+		try { json = c.callString("ДекодироватьСообщениеAVRO", {data, std::string(""), true}); } catch (const std::exception& e) { error = e.what(); }
+		check(contains(json, "42"), "ДекодироватьСообщениеAVRO(Данные, \"\", Истина): " + json + error);
+		std::string schemaOut;
+		error.clear();
+		try { schemaOut = c.callString("ПолучитьСхемуAVRO", {data}); } catch (const std::exception& e) { error = e.what(); }
+		check(contains(schemaOut, "\"name\""), "ПолучитьСхемуAVRO(Данные): " + schemaOut.substr(0, 60) + error);
+	}
+
 	// Payloads read by one ЧитатьПакетСообщений call (short wait)
 	std::vector<boost::json::object> pollRegular(AddIn& c)
 	{
@@ -1341,6 +1446,8 @@ int main(int argc, char** argv)
 		{"AC-18", ac18},
 		{"FIX-1-3", fix1to3},
 		{"FIX-4", fix4},
+		{"FORK-RO", forkResetOffsets},
+		{"FORK-AVRO-DEF", forkAvroDefaults},
 		{"FIX-5", fix5},
 		{"FIX-6", fix6},
 		{"FIX-7", fix7},
