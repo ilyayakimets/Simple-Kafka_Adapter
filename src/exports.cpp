@@ -23,8 +23,78 @@
 
 #include "SimpleKafka1C.h"
 
+#include <cstring>
+#include <string>
+
 #ifdef _WIN32
 #pragma warning (disable : 4311 4302)
+#endif
+
+#ifdef _WIN32
+// One copy per process. A non-isolated 1C connection loads a NEW copy of the dll into rphost for every session
+// (template unpacked to Temp under a new name) and never unloads it. Each copy that starts librdkafka/OpenSSL takes
+// its own TLS slots, and the process has 1088: after a few hundred sessions a new connection fails
+// (SSL_CTX_new failed / "object not created"). So every later copy of the SAME build hands object creation
+// to the first copy and never starts anything itself (measured on the V8KafkaClient twin: ~155 -> ~2000 sessions).
+namespace {
+using GetClassObjectFn = long (*)(const WCHAR_T *, IComponentBase **);
+using DestroyObjectFn = long (*)(IComponentBase **);
+using BuildFn = const char *(*)();
+
+HMODULE selfModule() {
+    HMODULE h = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&selfModule), &h);
+    return h;
+}
+
+const char *buildId() {
+    static const std::string id = std::string(SimpleKafka1C::Version) + "|" __DATE__ " " __TIME__;
+    return id.c_str();
+}
+
+// The first loaded copy of this build in this process. Registered in a process environment variable named with the
+// pid (a child process inherits the variable but looks up its own pid), checked to be a loaded module of the same build.
+HMODULE ownerModule() {
+    static const HMODULE owner = [] {
+        const HMODULE self = selfModule();
+        const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+        const std::wstring var = L"SIMPLEKAFKA1C_OWNER_" + pid;
+        HANDLE mtx = CreateMutexW(nullptr, FALSE, (L"Local\\SimpleKafka1COwner-" + pid).c_str());
+        if (mtx) WaitForSingleObject(mtx, 10000);
+        HMODULE found = nullptr;
+        wchar_t buf[32] = {};
+        if (GetEnvironmentVariableW(var.c_str(), buf, 32)) {
+            auto h = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(_wcstoui64(buf, nullptr, 16)));
+            HMODULE check = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(h), &check) && check == h) {
+                auto build = reinterpret_cast<BuildFn>(GetProcAddress(h, "SimpleKafka1CBuild"));
+                if (build && std::strcmp(build(), buildId()) == 0) found = h;
+            }
+        }
+        if (!found) {
+            // Pinned: objects created here may be used through later copies, so this copy must never unload.
+            HMODULE pinned = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&selfModule), &pinned);
+            wchar_t hex[32];
+            swprintf(hex, 32, L"%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self)));
+            SetEnvironmentVariableW(var.c_str(), hex);
+            found = self;
+        }
+        if (mtx) {
+            ReleaseMutex(mtx);
+            CloseHandle(mtx);
+        }
+        return found;
+    }();
+    return owner;
+}
+}  // namespace
+
+// FORK: one-copy-per-process — see docs/FORK_DIVERGENCE.md#one-copy-per-process
+extern "C" const char *SimpleKafka1CBuild() { return buildId(); }
 #endif
 
 const WCHAR_T *GetClassNames() {
@@ -34,6 +104,11 @@ const WCHAR_T *GetClassNames() {
 }
 
 long GetClassObject(const WCHAR_T *clsName, IComponentBase **pInterface) {
+#if defined(_WIN32) && !defined(SIMPLEKAFKA_NO_OWNER)
+    const HMODULE owner = ownerModule();
+    if (owner != selfModule())
+        return reinterpret_cast<GetClassObjectFn>(GetProcAddress(owner, "GetClassObject"))(clsName, pInterface);
+#endif
     if (!*pInterface) {
         auto cls_name = std::u16string(reinterpret_cast<const char16_t *>(clsName));
         if (cls_name == u"simpleKafka1C") {
@@ -45,6 +120,11 @@ long GetClassObject(const WCHAR_T *clsName, IComponentBase **pInterface) {
 }
 
 long DestroyObject(IComponentBase **pInterface) {
+#if defined(_WIN32) && !defined(SIMPLEKAFKA_NO_OWNER)
+    const HMODULE owner = ownerModule();  // the object was made by the owner copy: freed by its code and heap
+    if (owner != selfModule())
+        return reinterpret_cast<DestroyObjectFn>(GetProcAddress(owner, "DestroyObject"))(pInterface);
+#endif
     if (!*pInterface) {
         return -1;
     }

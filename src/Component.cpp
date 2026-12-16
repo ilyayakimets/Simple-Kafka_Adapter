@@ -284,7 +284,15 @@ bool Component::CallAsFunc(const long method_num, tVariant *ret_value, tVariant 
         }
     }
     onMethodEnd(alias);
-    storeVariable(result, *ret_value);
+    try {
+        // UTF-8 -> UTF-16 throws on text that is not UTF-8 (a foreign message read as a string): nothing may
+        // leave a Native API call, an exception here would take down the 1C process.
+        // FORK: store-result-guard — docs/FORK_DIVERGENCE.md#store-result-guard
+        storeVariable(result, *ret_value);
+    } catch (const std::exception &e) {
+        msg_err = e.what();
+        return false;
+    }
 
     return true;
 }
@@ -534,10 +542,10 @@ std::wstring Component::toUpper(std::wstring str) {
 
 std::string Component::toUTF8String(std::basic_string_view<WCHAR_T> src) {
 #if (defined _WIN32 && _MSC_VER < 1930)
-    static std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> cvt_utf8_utf16;
+    thread_local std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> cvt_utf8_utf16;
     return cvt_utf8_utf16.to_bytes(src.data(), src.data() + src.size());
 #else 
-    static std::wstring_convert<deletable_facet<std::codecvt<char16_t, char, std::mbstate_t>>, char16_t> conv16;
+    thread_local std::wstring_convert<deletable_facet<std::codecvt<char16_t, char, std::mbstate_t>>, char16_t> conv16;
     // Convert by explicit range: the 1C buffer is (pwstrVal, wstrLen) and is not
     // guaranteed to be null-terminated. The pointer-only to_bytes() overload reads
     // until a NUL via char_traits::length(), which over-reads past the buffer for
@@ -550,7 +558,7 @@ std::wstring Component::toWstring(std::basic_string_view<WCHAR_T> src) {
 #if (defined _WIN32 && _MSC_VER < 1930)
     return std::wstring(src);
 #else
-    static std::wstring_convert<std::codecvt_utf16<wchar_t, 0x10ffff, std::little_endian>> conv;
+    thread_local std::wstring_convert<std::codecvt_utf16<wchar_t, 0x10ffff, std::little_endian>> conv;
     return conv.from_bytes(reinterpret_cast<const char*>(src.data()),
                            reinterpret_cast<const char*>(src.data() + src.size()));
 #endif
@@ -558,11 +566,11 @@ std::wstring Component::toWstring(std::basic_string_view<WCHAR_T> src) {
 
 std::u16string Component::toUTF16String(std::string_view src) {
 #if (defined _WIN32 && _MSC_VER < 1930)
-    static std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> cvt_utf8_utf16;
+    thread_local std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> cvt_utf8_utf16;
     std::wstring tmp = cvt_utf8_utf16.from_bytes(src.data(), src.data() + src.size());
     return std::u16string(reinterpret_cast<const char16_t *>(tmp.data()), tmp.size());
 #else 
-    static std::wstring_convert<deletable_facet<std::codecvt<char16_t, char, std::mbstate_t>>, char16_t> conv16;
+    thread_local std::wstring_convert<deletable_facet<std::codecvt<char16_t, char, std::mbstate_t>>, char16_t> conv16;
     // Convert by explicit range (see toUTF8String): the pointer-only from_bytes()
     // overload ignores src.size() and stops at the first NUL, which truncates
     // strings with embedded NULs and over-reads non-terminated string_views.
@@ -636,7 +644,7 @@ std::u16string Component::toUTF16String(std::wstring_view src) {
 #if (defined _WIN32 && _MSC_VER < 1930)
     return std::u16string(reinterpret_cast<const char16_t *>(src.data()), src.size());
 #else
-    static std::wstring_convert<std::codecvt_utf8<wchar_t>> conv_wide_to_utf8;
+    thread_local std::wstring_convert<std::codecvt_utf8<wchar_t>> conv_wide_to_utf8;
     return toUTF16String(conv_wide_to_utf8.to_bytes(src.data(), src.data() + src.size()));
 #endif
 }
