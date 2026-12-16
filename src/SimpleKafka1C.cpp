@@ -1,10 +1,12 @@
-﻿#include <boost/algorithm/string/split.hpp>          // boost::algorithm::split
+#include <boost/algorithm/string/split.hpp>          // boost::algorithm::split
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/json.hpp>
 #ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>     // getpid()
 #endif
 
 #include <thread>
@@ -20,6 +22,7 @@
 
 #include "md5.h"
 #include "SimpleKafka1C.h"
+#include "schema_registry_config.h"
 #include "utils.h"
 
 // Library version headers for GetBuildInfo / ВерсияСборки.
@@ -36,6 +39,7 @@
 #include <openssl/provider.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 
 // Protobuf helpers moved to protobuf_methods.cpp
@@ -130,6 +134,15 @@ bool containsWeakSha1Cert(const std::string& pemPath, std::string& details)
 			break;
 		}
 
+		// Самоподписанный корень — якорь доверия: OpenSSL не проверяет его собственную подпись
+		// (без X509_V_FLAG_CHECK_SS_SIGNATURE), поэтому SHA-1 у корня на рукопожатие и SECLEVEL не влияет.
+		// Блокируем только сертификаты, чья подпись реально проверяется: промежуточные и конечные.
+		if (X509_check_issued(cert, cert) == X509_V_OK)
+		{
+			X509_free(cert);
+			continue;
+		}
+
 		const int sigNid = X509_get_signature_nid(cert);
 		const char* sigName = OBJ_nid2sn(sigNid);
 		if (sigName != nullptr)
@@ -163,21 +176,10 @@ void SimpleKafka1C::clEventCb::event_cb(RdKafka::Event& event)
 
 	if (!logDir.empty())
 	{
-
-		std::string bufnameCS = consumerLogName;
-		std::string bufnameST = statLogName;
-
-		if (!clientid.empty())
-		{
-			bufnameCS = bufnameCS + clientid + "_";
-			bufnameST = bufnameST + clientid + "_";
-		}
-
-			eventFile.open(logDir + bufnameCS + std::to_string(pid) + "_" + currentDateTime(formatLogFiles.c_str()) + ".log", std::ios_base::app);
-		
-		if (statisticsOn) {
-				statFile.open(logDir + bufnameST + std::to_string(pid) + "_" + currentDateTime(formatLogFiles.c_str()) + ".log", std::ios_base::app);
-		}		
+		const std::string date = currentDateTime(formatLogFiles.c_str());
+		log_files::openAppend(eventFile, logDir, consumerLogName, clientid, pid, date);
+		if (statisticsOn)
+			log_files::openAppend(statFile, logDir, statLogName, clientid, pid, date);
 	}
 
 	switch (event.type())
@@ -251,20 +253,19 @@ void SimpleKafka1C::clDeliveryReportCb::dr_cb(RdKafka::Message& message)
 	// независимо от LogDirectory и пакетного режима)
 	if (message.err() != RdKafka::ERR_NO_ERROR && asyncError)
 	{
+		// Причина отказа известна только здесь: без топика, партиции и кода
+		// вызывающая сторона в 1С может опереться лишь на лог librdkafka,
+		// который в промышленной среде обычно недоступен.
+		std::string detail = std::string("Delivery failed: ") + message.errstr()
+			+ " (topic=" + message.topic_name()
+			+ ", partition=" + std::to_string(message.partition())
+			+ ", code=" + std::to_string(static_cast<int>(message.err())) + ")";
+
 		std::lock_guard<std::mutex> lk(asyncError->mtx);
-		asyncError->lastError = std::string("Delivery failed: ") + message.errstr();
+		asyncError->lastError = detail;
 	}
 
-	if (!logDir.empty())
-	{
-		std::string bufname = producerLogName;
-
-		if (!clientid.empty())
-		{
-			bufname = bufname + clientid + "_";
-		}
-			eventFile.open(logDir + bufname + std::to_string(pid) + "_" + currentDateTime(formatLogFiles.c_str()) + ".log", std::ios_base::app);
-	}
+	log_files::openAppend(eventFile, logDir, producerLogName, clientid, pid, currentDateTime(formatLogFiles.c_str()));
 
 	if (eventFile.is_open())
 	{
@@ -321,44 +322,117 @@ void SimpleKafka1C::clDeliveryReportCb::dr_cb(RdKafka::Message& message)
 void SimpleKafka1C::clRebalanceCb::rebalance_cb(RdKafka::KafkaConsumer* consumer,
 	RdKafka::ErrorCode err,
 	std::vector<RdKafka::TopicPartition*>& partitions)
-	{
+{
 	std::lock_guard<std::mutex> lk(offsetsMtx);
+
+	// With a rebalance_cb the application must apply every assignment change itself.
+	// COOPERATIVE (cooperative-sticky, group.protocol=consumer) passes only the delta
+	// and requires incremental_assign/incremental_unassign; EAGER requires assign/unassign.
+	const bool cooperative = consumer->rebalance_protocol() == "COOPERATIVE";
+
 	if (err == RdKafka::ERR__ASSIGN_PARTITIONS)
 	{
-		if (offsets.size()) 
+		// Reading positions are applied once, on the first non-empty assignment
+		if (!offsets.empty() && !partitions.empty())
 		{
-
-			for (unsigned int i = 0; i < partitions.size(); i++) 
+			for (auto* partition : partitions)
 			{
-				for (unsigned int j = 0; j < offsets.size(); j++)
+				for (auto* offset : offsets)
 				{
-					if (partitions[i]->topic() == offsets[j]->topic() &&
-						partitions[i]->partition() == offsets[j]->partition()) {
-
-						partitions[i]->set_offset(offsets[j]->offset());
+					if (partition->topic() == offset->topic() &&
+						partition->partition() == offset->partition())
+					{
+						partition->set_offset(offset->offset());
 						break;
 					}
 				}
 			}
 
-			consumer->assign(partitions);
-
-			for (auto offset : offsets)
+			for (auto* offset : offsets)
 			{
 				delete offset;
 			}
-
 			offsets.clear();
 		}
-	}
-	else {
-		consumer->unassign();
 
-		for (auto offset : offsets)
+		bool assigned = true;
+		if (cooperative)
 		{
-			delete offset;
+			if (RdKafka::Error* error = consumer->incremental_assign(partitions))
+			{
+				reportError("Rebalance incremental_assign failed: " + error->str());
+				delete error;
+				assigned = false;
+			}
 		}
-		offsets.clear();
+		else
+		{
+			RdKafka::ErrorCode assignErr = consumer->assign(partitions);
+			if (assignErr != RdKafka::ERR_NO_ERROR)
+			{
+				reportError("Rebalance assign failed: " + RdKafka::err2str(assignErr));
+				assigned = false;
+			}
+		}
+
+		// Keep the application pause on partitions that came (back) to this consumer
+		if (assigned && !paused.empty())
+		{
+			std::vector<RdKafka::TopicPartition*> toPause;
+			for (auto* partition : partitions)
+			{
+				if (paused.count({ partition->topic(), partition->partition() }))
+					toPause.push_back(partition);
+			}
+			if (!toPause.empty())
+			{
+				RdKafka::ErrorCode pauseErr = consumer->pause(toPause);
+				if (pauseErr != RdKafka::ERR_NO_ERROR)
+					reportError("Rebalance pause failed: " + RdKafka::err2str(pauseErr));
+			}
+		}
+	}
+	else
+	{
+		// ERR__REVOKE_PARTITIONS or a rebalance error: drop the partitions
+		if (err != RdKafka::ERR__REVOKE_PARTITIONS)
+			reportError("Rebalance error: " + RdKafka::err2str(err));
+
+		if (cooperative)
+		{
+			if (RdKafka::Error* error = consumer->incremental_unassign(partitions))
+			{
+				reportError("Rebalance incremental_unassign failed: " + error->str());
+				delete error;
+			}
+		}
+		else
+		{
+			RdKafka::ErrorCode unassignErr = consumer->unassign();
+			if (unassignErr != RdKafka::ERR_NO_ERROR)
+				reportError("Rebalance unassign failed: " + RdKafka::err2str(unassignErr));
+		}
+	}
+}
+
+void SimpleKafka1C::clRebalanceCb::reportError(const std::string& error) const
+{
+	if (!events)
+		return;
+
+	if (events->asyncError)
+	{
+		std::lock_guard<std::mutex> lk(events->asyncError->mtx);
+		events->asyncError->lastError = error;
+	}
+
+	if (!events->logDir.empty())
+	{
+		std::ofstream eventFile;
+		log_files::openAppend(eventFile, events->logDir, events->consumerLogName, events->clientid, events->pid,
+			currentDateTime(events->formatLogFiles.c_str()));
+		if (eventFile.is_open())
+			eventFile << currentDateTime() << "ERROR: " << error << std::endl;
 	}
 }
 
@@ -393,6 +467,7 @@ SimpleKafka1C::SimpleKafka1C()
 	// Подключаем общий потокобезопасный слот асинхронных ошибок к колбэкам
 	cl_event_cb.asyncError = asyncErrorState;
 	cl_dr_cb.asyncError = asyncErrorState;
+	cl_rebalance_cb.events = &cl_event_cb;
 
 	clearMessageMetadata();
 
@@ -434,6 +509,8 @@ SimpleKafka1C::SimpleKafka1C()
 	AddMethod(L"SetReadingPosition", L"УстановитьПозициюЧтения", this, &SimpleKafka1C::setReadingPosition, { {2, 0}, {3, std::string("")} });
 	AddMethod(L"SetReadingPositions", L"УстановитьПозицииЧтения", this, &SimpleKafka1C::setReadingPositions, { {1, std::string("")} }); // experimental
 	AddMethod(L"StopConsumer", L"ОстановитьКонсьюмера", this, &SimpleKafka1C::stopConsumer);
+	AddMethod(L"PauseConsumption", L"ПриостановитьЧтение", this, &SimpleKafka1C::pauseConsumption, { {0, std::string("")}, {1, -1} });
+	AddMethod(L"ResumeConsumption", L"ВозобновитьЧтение", this, &SimpleKafka1C::resumeConsumption, { {0, std::string("")}, {1, -1} });
 	AddMethod(L"SetWaitingTimeout", L"УстановитьТаймаутОжидания", this, &SimpleKafka1C::setWaitingTimeout);
 	AddMethod(L"SetProducerFlushTimeout", L"УстановитьТаймаутОчисткиПродюсера", this, &SimpleKafka1C::setProducerFlushTimeout);
 	AddMethod(L"SetConsumerCloseTimeout", L"УстановитьТаймаутОчисткиКонсьюмера", this, &SimpleKafka1C::setConsumerCloseTimeout);
@@ -442,6 +519,22 @@ SimpleKafka1C::SimpleKafka1C()
 	AddMethod(L"ReadMessage", L"ПрочитатьСообщение", this, &SimpleKafka1C::getMessage);
 	AddMethod(L"ConsumeBatch", L"ЧитатьПакетСообщений", this, &SimpleKafka1C::consumeBatch,
 		{ {0, 100}, {1, 1000}, {2, false} });
+	AddMethod(L"StartPushConsumer", L"ЗапуститьФоновоеЧтение", this, &SimpleKafka1C::startPushConsumer,
+		{ {0, 100}, {1, 1000}, {2, false}, {3, 100} });
+	AddMethod(L"StopPushConsumer", L"ОстановитьФоновоеЧтение", this, &SimpleKafka1C::stopPushConsumer);
+	AddMethod(L"IsPushConsumerRunning", L"ФоновоеЧтениеЗапущено", this, &SimpleKafka1C::isPushConsumerRunning);
+
+	// share consumer (KIP-932, Queues for Kafka) — experimental
+	AddMethod(L"InitializeShareConsumer", L"ИнициализироватьКонсьюмераОчереди", this, &SimpleKafka1C::initShareConsumer);
+	AddMethod(L"ShareSubscribe", L"ПодписатьсяНаОчередь", this, &SimpleKafka1C::shareSubscribe);
+	AddMethod(L"ShareUnsubscribe", L"ОтписатьсяОтОчереди", this, &SimpleKafka1C::shareUnsubscribe);
+	AddMethod(L"ShareReadBatch", L"ПрочитатьПакетИзОчереди", this, &SimpleKafka1C::shareReadBatch,
+		{ {0, 1000}, {1, false}, {2, false} });
+	AddMethod(L"ShareAcknowledge", L"ПодтвердитьСообщениеОчереди", this, &SimpleKafka1C::shareAcknowledge);
+	AddMethod(L"ShareAcknowledgeBatch", L"ПодтвердитьСообщенияОчереди", this, &SimpleKafka1C::shareAcknowledgeBatch);
+	AddMethod(L"ShareCommit", L"ЗафиксироватьПодтвержденияОчереди", this, &SimpleKafka1C::shareCommit, { {0, 5000} });
+	AddMethod(L"StopShareConsumer", L"ОстановитьКонсьюмераОчереди", this, &SimpleKafka1C::stopShareConsumer);
+
 	AddMethod(L"GetMessageData", L"ПолучитьДанныеСообщения", this, &SimpleKafka1C::getMessageData, { {0, false} });
 	AddMethod(L"GetMessageKey", L"ПолучитьКлючСообщения", this, &SimpleKafka1C::getMessageKey);
 	AddMethod(L"GetMessageHeaders", L"ПолучитьЗаголовкиСообщения", this, &SimpleKafka1C::getMessageHeaders);
@@ -454,12 +547,13 @@ SimpleKafka1C::SimpleKafka1C()
 	// - modern methods
 
 	// + admin api
-	AddMethod(L"GetTopics", L"ПолучитьСписокТопиков", this, &SimpleKafka1C::getListOfTopics);
+	AddMethod(L"GetTopics", L"ПолучитьСписокТопиков", this, &SimpleKafka1C::getListOfTopics, { {1, 5000} });
 	AddMethod(L"GetTopicMetadata", L"ПолучитьМетаданныеТопика", this, &SimpleKafka1C::getTopicMetadata, { {2, 5000} });
 	AddMethod(L"getConsumerCurrentGroupOffset", L"ПолучитьСмещенияТекущегоКонсьюмера", this, &SimpleKafka1C::getConsumerCurrentGroupOffset, { {0, std::string("")}, {1, 5000}});
 	AddMethod(L"getConsumerGroupOffsets", L"ПолучитьСмещенияГруппыКонсьюмеров", this, &SimpleKafka1C::getConsumerGroupOffsets, { {1, std::string("")}, {2, 5000}});
 	AddMethod(L"CreateTopic", L"СоздатьТопик", this, &SimpleKafka1C::createTopic);
 	AddMethod(L"DeleteTopic", L"УдалитьТопик", this, &SimpleKafka1C::deleteTopic);
+	AddMethod(L"CreatePartitions", L"УвеличитьЧислоПартиций", this, &SimpleKafka1C::createPartitions, { {3, 10000} });
 	AddMethod(L"DeleteRecords", L"УдалитьЗаписи", this, &SimpleKafka1C::deleteRecords, { {3, 10000} });
 	AddMethod(L"GetTopicConfig", L"ПолучитьНастройкиТопика", this, &SimpleKafka1C::getTopicConfig, { {2, 5000} });
 	AddMethod(L"SetTopicConfig", L"УстановитьНастройкиТопика", this, &SimpleKafka1C::setTopicConfig, { {3, 10000} });
@@ -481,6 +575,8 @@ SimpleKafka1C::SimpleKafka1C()
 	// + consumer group management
 	AddMethod(L"DeleteConsumerGroup", L"УдалитьГруппуКонсьюмеров", this, &SimpleKafka1C::deleteConsumerGroup);
 	AddMethod(L"ResetConsumerGroupOffsets", L"СброситьОфсетыГруппыКонсьюмеров", this, &SimpleKafka1C::resetConsumerGroupOffsets);
+	// FORK: reset-offsets-by-number — docs/FORK_DIVERGENCE.md#reset-offsets-by-number
+	AddMethod(L"ResetConsumerGroupOffsetsToTimestamp", L"СброситьОфсетыГруппыКонсьюмеровКВременнойМетке", this, &SimpleKafka1C::resetConsumerGroupOffsetsToTimestamp);
 	AddMethod(L"GetConsumerGroupList", L"ПолучитьСписокГруппКонсьюмеров", this, &SimpleKafka1C::getConsumerGroupList, { {1, 5000} });
 	AddMethod(L"DescribeConsumerGroup", L"ОписатьГруппуКонсьюмеров", this, &SimpleKafka1C::describeConsumerGroup, { {2, 10000} });
 	// - consumer group management
@@ -529,8 +625,11 @@ SimpleKafka1C::SimpleKafka1C()
 		{ {1, -1}, {3, std::string("")}, {4, std::string("")} });
 	AddMethod(L"SaveAvroFile", L"СохранитьФайлAVRO", this, &SimpleKafka1C::saveAvroFile);
 	AddMethod(L"DecodeAvroMessage", L"ДекодироватьСообщениеAVRO", this, &SimpleKafka1C::decodeAvroMessage,
-		{ {1, std::string("")}, {2, true} });
-	AddMethod(L"GetAvroSchema", L"ПолучитьСхемуAVRO", this, &SimpleKafka1C::getAvroSchema);
+		// FORK: base64-default-heuristic — the default must not be Undefined: 1C treats an empty default value as
+		// "no default" and fails a shorter call with "Недостаточно фактических параметров". Any non-Boolean means Auto.
+		{ {1, std::string("")}, {2, true}, {3, std::string("")} });
+	AddMethod(L"GetAvroSchema", L"ПолучитьСхемуAVRO", this, &SimpleKafka1C::getAvroSchema,
+		{ {1, std::string("")} });  // FORK: base64-default-heuristic — not Undefined, see DecodeAvroMessage
 
 	// Protobuf
 	AddMethod(L"PutProtoSchema", L"СохранитьСхемуProtobuf", this, &SimpleKafka1C::putProtoSchema);
@@ -559,11 +658,19 @@ SimpleKafka1C::SimpleKafka1C()
 #endif
 }
 
+void SimpleKafka1C::Done()
+{
+	stopPushConsumer();
+}
+
 SimpleKafka1C::~SimpleKafka1C()
 {
 	clearMessageMetadata();
 
+	// Must finish before the consumer is closed: the worker thread uses hConsumer.
+	stopPushConsumer();
 	stopConsumer();
+	stopShareConsumer();
 	stopProducer();
 
 	// Очистка rebalance callback offsets для предотвращения утечки памяти
@@ -603,9 +710,10 @@ void SimpleKafka1C::setParameter(const variant_t& key, const variant_t& value)
 	}
 	const std::string k = std::get<std::string>(key);
 	const std::string v = std::get<std::string>(value);
-	// upsert: один ключ — одно значение. Иначе на переиспользуемом экземпляре
-	// настройки накапливаются дублями, а clientID()/getSettingValue() расходятся
-	// (первое vs последнее значение).
+
+	// Один ключ — одно значение. Иначе на переиспользуемом экземпляре компоненты
+	// настройки копятся дублями, а clientID() (берёт первое значение) и
+	// getSettingValue() (последнее) начинают расходиться.
 	for (auto& s : settings)
 	{
 		if (s.Key == k)
@@ -626,7 +734,8 @@ std::string SimpleKafka1C::getParameters()
 	{
 		boost::json::object paramObj;
 		paramObj["key"] = setting.Key;
-		paramObj["value"] = setting.Value;
+		// Secrets are not returned (specs/schema-registry-tls-auth.md, R9)
+		paramObj["value"] = schema_registry::isSecretKey(setting.Key) ? std::string("***") : setting.Value;
 		parametersArray.push_back(paramObj);
 	}
 
@@ -657,8 +766,8 @@ bool SimpleKafka1C::setPartitioner(const variant_t& partitionerType)
 	}
 
 	partitionerStrategy = type;
-	// Устанавливаем параметр для применения при инициализации продюсера (upsert,
-	// чтобы повторные вызовы не плодили дубли "partitioner").
+	// Применится при инициализации продюсера. Тоже upsert, чтобы повторные вызовы
+	// не плодили дубли "partitioner".
 	bool found = false;
 	for (auto& s : settings)
 	{
@@ -688,6 +797,94 @@ std::string SimpleKafka1C::clientID()
 	}
 
 	return result;
+}
+
+//================================== Service log (specs/logging-76.md) =================
+
+namespace
+{
+// 1C methods that create a short-lived service client (R7)
+bool isServiceMethod(const std::wstring& alias)
+{
+	static const std::set<std::wstring> methods = {
+		L"GetTopics", L"PingBroker", L"GetClusterInfo", L"GetBrokerInfo", L"GetTopicMetadata",
+		L"GetPartitionWatermarks", L"GetPartitionMessageCount", L"GetTopicSize", L"GetTopicConfig",
+		L"SetTopicConfig", L"GetBrokerConfig", L"SetBrokerConfig", L"CreateTopic", L"DeleteTopic",
+		L"CreatePartitions", L"DeleteRecords", L"GetConsumerGroupList", L"DescribeConsumerGroup",
+		L"DeleteConsumerGroup", L"GetTopicConsumerGroups", L"GetConsumerLag", L"AddAcl", L"DeleteAcl",
+		L"DescribeAcls", L"ReadMessageByOffset", L"SetReadingPosition", L"SetReadingPositions"};
+	return methods.count(alias) > 0;
+}
+
+std::string variantString(const std::shared_ptr<variant_t>& v)
+{
+	if (!v)
+		return {};
+	if (const auto* s = std::get_if<std::string>(v.get()))
+		return *s;
+	return {};
+}
+
+std::string asciiName(const std::wstring& alias)
+{
+	std::string name;
+	for (wchar_t c : alias)
+		name += static_cast<char>(c);	// English aliases are ASCII
+	return name;
+}
+} // namespace
+
+std::shared_ptr<ServiceLog> SimpleKafka1C::currentServiceLog()
+{
+	if (serviceLogCall)
+		return serviceLogCall;
+	static const auto disabled = std::make_shared<ServiceLog>("", "", "", 0);
+	return disabled;
+}
+
+void SimpleKafka1C::onMethodBegin(const std::wstring& alias, const std::vector<variant_t>& args)
+{
+	serviceLogCall.reset();
+	if (!isServiceMethod(alias))
+		return;
+	try
+	{
+		const std::string dir = variantString(logDirectory);
+		if (dir.empty())
+			return;	// R8: no directory, no service log
+		std::string format = variantString(formatLogFiles);
+		if (format.empty())
+			format = "%Y%m%d";
+		serviceLogCall = std::make_shared<ServiceLog>(dir, format, clientID(), pid);
+
+		std::string line = "Info: " + asciiName(alias) + ".";
+		// first argument of most service methods is the broker list
+		if (!args.empty())
+			if (const auto* s = std::get_if<std::string>(&args[0]); s && s->find(':') != std::string::npos)
+				line += " brokers-" + *s;
+		serviceLogCall->write(line);
+	}
+	catch (...)
+	{
+		serviceLogCall.reset();
+	}
+}
+
+void SimpleKafka1C::onMethodEnd(const std::wstring& alias)
+{
+	if (!serviceLogCall)
+		return;
+	try
+	{
+		if (msg_err.empty())
+			serviceLogCall->write("Info: " + asciiName(alias) + ". Success");
+		else
+			serviceLogCall->write("Error: " + asciiName(alias) + ": " + msg_err);
+	}
+	catch (...)
+	{
+	}
+	serviceLogCall.reset();
 }
 
 std::string SimpleKafka1C::getSettingValue(std::string_view key) const
@@ -857,6 +1054,11 @@ bool SimpleKafka1C::prepareFilteredSettings(FilteredSettings& out, std::string& 
 			continue;
 		}
 #endif
+		// Schema Registry client settings are used by curl only (specs/schema-registry-tls-auth.md, R1)
+		if (schema_registry::isRegistryKey(setting.Key))
+		{
+			continue;
+		}
 		// On Linux feed PEM contents via ssl.*.pem to avoid file-based SSL_CTX_use_certificate_chain_file path.
 		if (linuxSsl && (setting.Key == "ssl.ca.location" || setting.Key == "ssl.certificate.location" || setting.Key == "ssl.key.location"))
 		{
@@ -957,7 +1159,9 @@ bool SimpleKafka1C::applyKafkaSettings(RdKafka::Conf* conf, std::string& error, 
 	return true;
 }
 
-bool SimpleKafka1C::applyKafkaSettings(rd_kafka_conf_t* conf, std::string& error)
+bool SimpleKafka1C::applyKafkaSettings(rd_kafka_conf_t* conf, std::string& error,
+                                       const std::set<std::string>* skipKeys,
+                                       std::vector<std::string>* skippedKeys)
 {
 	FilteredSettings fs;
 	if (!prepareFilteredSettings(fs, error))
@@ -969,6 +1173,14 @@ bool SimpleKafka1C::applyKafkaSettings(rd_kafka_conf_t* conf, std::string& error
 
 	for (const auto& p : fs.params)
 	{
+		if (skipKeys != nullptr && skipKeys->count(p.key) > 0)
+		{
+			if (skippedKeys != nullptr)
+			{
+				skippedKeys->push_back(p.key);
+			}
+			continue;
+		}
 		if (rd_kafka_conf_set(conf, p.key.c_str(), p.value.c_str(), errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK)
 		{
 			error = enrichSslError(errstr);
@@ -1062,15 +1274,8 @@ bool SimpleKafka1C::setFormatLogFiles(const variant_t& format)
 
 void SimpleKafka1C::openEventFile(const std::string& logName, std::ofstream& eventFile)
 {
-	if (!cl_event_cb.logDir.empty())
-	{
-		std::string bufname = logName;
-		if (!cl_event_cb.clientid.empty())
-		{
-			bufname = bufname + cl_event_cb.clientid + "_";
-		}
-			eventFile.open(cl_event_cb.logDir + bufname + std::to_string(pid) + "_" + currentDateTime(cl_event_cb.formatLogFiles.c_str()) + ".log", std::ios_base::app);
-	}
+	log_files::openAppend(eventFile, cl_event_cb.logDir, logName, cl_event_cb.clientid, pid,
+		currentDateTime(cl_event_cb.formatLogFiles.c_str()));
 }
 
 //================================== Metrics API ==========================================

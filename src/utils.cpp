@@ -1,20 +1,12 @@
 #include "utils.h"
 
 #include <chrono>
+#include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <ctime>
 #include <regex>
 #include <boost/json.hpp>
-
-char* slice(char* s, size_t from, size_t to)
-{
-	size_t j = 0;
-	for (size_t i = from; i <= to; ++i)
-		s[j++] = s[i];
-	s[j] = 0;
-	return s;
-}
 
 std::string base64Encode(const uint8_t* data, size_t len)
 {
@@ -61,19 +53,32 @@ bool tryBase64Decode(const std::string& input, std::vector<char>& out)
 
 	std::vector<int> sextets;
 	sextets.reserve(input.size());
+	size_t padding = 0;
 	for (unsigned char c : input)
 	{
-		if (c == '=') break; // padding -> end of meaningful data
 		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
 			continue; // skip whitespace / line breaks
+		if (c == '=')
+		{
+			if (++padding > 2)
+				return false; // at most two padding characters
+			continue;
+		}
+		if (padding != 0)
+			return false; // data after padding -> not valid base64
 		const int v = val(c);
 		if (v < 0)
-			return false; // genuinely not base64 -> treat input as raw bytes
+			return false; // not valid base64
 		sextets.push_back(v);
 	}
 
 	const size_t k = sextets.size();
 	if (k == 0 || (k % 4) == 1)
+		return false;
+	// Padding, when present, must complete the final group to a multiple of 4:
+	// k%4==3 -> exactly one '=', k%4==2 -> exactly two, k%4==0 -> none at all.
+	// Unpadded input stays acceptable.
+	if (padding != 0 && ((k + padding) % 4) != 0)
 		return false;
 
 	std::vector<char> result;
@@ -109,6 +114,48 @@ bool tryBase64Decode(const std::string& input, std::vector<char>& out)
 
 	out = std::move(result);
 	return true;
+}
+
+bool resolveBase64Input(const std::string& input, Base64Hint hint, std::vector<char>& out,
+                         bool& wasBase64Decoded, std::string& errorOut)
+{
+	switch (hint)
+	{
+	case Base64Hint::ForceNo:
+		out.assign(input.begin(), input.end());
+		wasBase64Decoded = false;
+		return true;
+
+	case Base64Hint::ForceYes:
+	{
+		std::vector<char> decoded;
+		if (!tryBase64Decode(input, decoded))
+		{
+			errorOut = "IsBase64=true, but input is not valid base64";
+			return false;
+		}
+		out = std::move(decoded);
+		wasBase64Decoded = true;
+		return true;
+	}
+
+	case Base64Hint::Auto:
+	default:
+	{
+		std::vector<char> decoded;
+		if (tryBase64Decode(input, decoded))
+		{
+			out = std::move(decoded);
+			wasBase64Decoded = true;
+		}
+		else
+		{
+			out.assign(input.begin(), input.end());
+			wasBase64Decoded = false;
+		}
+		return true;
+	}
+	}
 }
 
 bool isValidUtf8(const char* data, size_t len)
@@ -173,7 +220,14 @@ bool isValidUtf8(const char* data, size_t len)
 
 std::string currentDateTime()
 {
+#ifdef _WIN32
 	std::chrono::time_point now = std::chrono::high_resolution_clock::now();
+#else
+	// The wall clock and not high_resolution_clock: libstdc++ defines
+	// high_resolution_clock as system_clock, but libc++ defines it as
+	// steady_clock, whose epoch is not the Unix epoch.
+	std::chrono::time_point now = std::chrono::system_clock::now();
+#endif
 	tm current{};
 
 #ifdef _WIN32
@@ -194,14 +248,13 @@ std::string currentDateTime()
 
 std::string currentDateTime(const char* format)
 {
-	std::chrono::time_point now = std::chrono::high_resolution_clock::now();
 	tm current{};
 
 #ifdef _WIN32
 	time_t time = std::time(nullptr);
 	localtime_s(&current, &time);
 #else
-	auto time = std::chrono::system_clock::to_time_t(now);
+	auto time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 	gmtime_r(&time, &current);
 #endif
 
@@ -433,5 +486,101 @@ bool isValidConsumerGroupId(const std::string& groupId, std::string& errorMsg)
 		return false;
 	}
 
+	return true;
+}
+
+//================================== Number utilities ==========================================
+
+bool variantToInt64(const variant_t& value, int64_t& out, std::string& errorMsg)
+{
+	// Largest magnitude for which a double still represents every integer exactly.
+	constexpr double exactIntegerLimit = 9007199254740992.0; // 2^53
+
+	if (std::holds_alternative<int32_t>(value))
+	{
+		out = static_cast<int64_t>(std::get<int32_t>(value));
+		return true;
+	}
+
+	if (std::holds_alternative<double>(value))
+	{
+		const double v = std::get<double>(value);
+
+		if (!std::isfinite(v))
+		{
+			errorMsg = "expected a finite number";
+			return false;
+		}
+
+		if (std::trunc(v) != v)
+		{
+			std::ostringstream oss;
+			oss << "expected a whole number, got " << v;
+			errorMsg = oss.str();
+			return false;
+		}
+
+		if (v > exactIntegerLimit || v < -exactIntegerLimit)
+		{
+			errorMsg = "number exceeds the exact integer range (2^53)";
+			return false;
+		}
+
+		out = static_cast<int64_t>(v);
+		return true;
+	}
+
+	errorMsg = "expected a number";
+	return false;
+}
+
+bool variantToTimestampMs(const variant_t& value, int64_t& out, std::string& errorMsg)
+{
+	int64_t parsed = 0;
+
+	if (std::holds_alternative<std::string>(value))
+	{
+		const std::string& raw = std::get<std::string>(value);
+
+		try
+		{
+			size_t consumed = 0;
+			parsed = std::stoll(raw, &consumed);
+			if (consumed != raw.size())
+				throw std::invalid_argument("trailing characters");
+		}
+		catch (...)
+		{
+			errorMsg = "expected a whole number of milliseconds since epoch, got \"" + raw + "\"";
+			return false;
+		}
+	}
+	else if (std::holds_alternative<int32_t>(value))
+	{
+		// A millisecond timestamp does not fit into int32 for any date after
+		// 1970-01-25, so an int32 here means the value was narrowed on its way
+		// from 1C and the original number cannot be restored. Refusing it keeps
+		// the component from silently seeking to a wrong position.
+		errorMsg = "the number arrived from 1C as int32 and no longer holds a millisecond "
+			"timestamp. Pass the timestamp as a String, for example \"1788972117044\"";
+		return false;
+	}
+	else
+	{
+		std::string convErr;
+		if (!variantToInt64(value, parsed, convErr))
+		{
+			errorMsg = convErr;
+			return false;
+		}
+	}
+
+	if (parsed < 0)
+	{
+		errorMsg = "timestamp must be a non-negative number of milliseconds since epoch";
+		return false;
+	}
+
+	out = parsed;
 	return true;
 }

@@ -11,6 +11,7 @@
 #include <boost/json.hpp>
 
 #include <sstream>
+#include <stdexcept>
 
 //================================== Consumer Lag and Group Info ==========================================
 
@@ -62,6 +63,16 @@ std::string SimpleKafka1C::getConsumerLag(const variant_t& brokers, const varian
 		return result;
 	}
 
+	// SSL/auth failures arrive asynchronously; record them to stop waiting early
+	// (specs/ssl-fail-fast.md). The state outlives rk: it is destroyed after rd_kafka_destroy.
+	connect_failure::ConnectFailureState connState;
+	const connect_failure::HintContext connHint = hintContext(tBrokers);
+	// The callback context logs the client's errors and librdkafka log (specs/logging-76.md)
+	ServiceCallbackContext connCallbacks;
+	connCallbacks.state = &connState;
+	connCallbacks.log = currentServiceLog();
+	connCallbacks.attach(conf);
+
 	// создаем консьюмера для Admin API
 	rd_kafka_t* rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
 	if (!rk)
@@ -82,10 +93,10 @@ std::string SimpleKafka1C::getConsumerLag(const variant_t& brokers, const varian
 		return result;
 	}
 
-	rd_kafka_resp_err_t err = rd_kafka_metadata(rk, 0, rkt, &metadata, tTimeout);
+	rd_kafka_resp_err_t err = connect_failure::slicedMetadata(rk, connState, 0, rkt, &metadata, tTimeout);
 	if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
 	{
-		msg_err = rd_kafka_err2str(err);
+		msg_err = connect_failure::formatConnectError("", rd_kafka_err2str(err), connState, connHint);
 		rd_kafka_topic_destroy(rkt);
 		rd_kafka_destroy(rk);
 		return result;
@@ -121,10 +132,10 @@ std::string SimpleKafka1C::getConsumerLag(const variant_t& brokers, const varian
 	}
 
 	// получаем committed offsets для группы консьюмеров
-	err = rd_kafka_committed(rk, partitions, tTimeout);
+	err = connect_failure::slicedCommitted(rk, connState, partitions, tTimeout);
 	if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
 	{
-		msg_err = rd_kafka_err2str(err);
+		msg_err = connect_failure::formatConnectError("", rd_kafka_err2str(err), connState, connHint);
 		rd_kafka_topic_partition_list_destroy(partitions);
 		rd_kafka_metadata_destroy(metadata);
 		rd_kafka_topic_destroy(rkt);
@@ -146,7 +157,7 @@ std::string SimpleKafka1C::getConsumerLag(const variant_t& brokers, const varian
 
 		// получаем watermark offsets для партиции
 		int64_t low = 0, high = 0;
-		err = rd_kafka_query_watermark_offsets(rk, tTopicName.c_str(), part->partition, &low, &high, tTimeout);
+		err = connect_failure::slicedWatermarks(rk, connState, tTopicName.c_str(), part->partition, &low, &high, tTimeout);
 
 		boost::property_tree::ptree partNode;
 		partNode.put("partition", part->partition);
@@ -227,17 +238,17 @@ std::string SimpleKafka1C::getTopicConsumerGroups(const variant_t& brokers, cons
 	rd_kafka_ListConsumerGroups(admin.get(), list_options, admin.queue());
 
 	// ожидаем результат
-	rd_kafka_event_t* rkev = rd_kafka_queue_poll(admin.queue(), tTimeout + 2000);
+	rd_kafka_event_t* rkev = admin.pollResult(tTimeout + 2000);
 	if (!rkev)
 	{
-		msg_err = "Timeout while retrieving group list";
+		msg_err = admin.describeFailure("Timeout while retrieving group list");
 		rd_kafka_AdminOptions_destroy(list_options);
 		return result;
 	}
 
 	if (rd_kafka_event_error(rkev))
 	{
-		msg_err = rd_kafka_event_error_string(rkev);
+		msg_err = admin.describeFailure(rd_kafka_event_error_string(rkev));
 		rd_kafka_event_destroy(rkev);
 		rd_kafka_AdminOptions_destroy(list_options);
 		return result;
@@ -299,10 +310,10 @@ std::string SimpleKafka1C::getTopicConsumerGroups(const variant_t& brokers, cons
 		return result;
 	}
 
-	rd_kafka_resp_err_t err = rd_kafka_metadata(admin.get(), 0, rkt, &metadata, tTimeout);
+	rd_kafka_resp_err_t err = admin.metadata(0, rkt, &metadata, tTimeout);
 	if (err != RD_KAFKA_RESP_ERR_NO_ERROR)
 	{
-		msg_err = rd_kafka_err2str(err);
+		msg_err = admin.describeFailure(rd_kafka_err2str(err));
 		rd_kafka_topic_destroy(rkt);
 		return result;
 	}
@@ -361,7 +372,7 @@ std::string SimpleKafka1C::getTopicConsumerGroups(const variant_t& brokers, cons
 
 		rd_kafka_ListConsumerGroupOffsets(admin.get(), grp_offsets_arr, 1, offsets_options, admin.queue());
 
-		rd_kafka_event_t* offset_ev = rd_kafka_queue_poll(admin.queue(), tTimeout + 1000);
+		rd_kafka_event_t* offset_ev = admin.pollResult(tTimeout + 1000);
 
 		bool hasOffsets = false;
 		boost::property_tree::ptree offsetsChildren;
@@ -448,6 +459,11 @@ std::string SimpleKafka1C::getConsumerCurrentGroupOffset(const variant_t& times,
 		msg_err = "Consumer not initialized";
 		return EMPTYSTR;
 	}
+	if (consumerEvents.failedFatal())  // R8: known SSL/auth failure, do not wait
+	{
+		msg_err = consumerEvents.describe("", "");
+		return EMPTYSTR;
+	}
 
 	std::stringstream s{};
 	long long timeline = 0;
@@ -468,7 +484,7 @@ std::string SimpleKafka1C::getConsumerCurrentGroupOffset(const variant_t& times,
 
 	if (metaErr != RdKafka::ERR_NO_ERROR || metadata == nullptr)
 	{
-		msg_err = "Failed to get metadata: " + RdKafka::err2str(metaErr);
+		msg_err = consumerEvents.describe("", "Failed to get metadata: " + RdKafka::err2str(metaErr));
 		if (metadata) delete metadata;
 		return EMPTYSTR;
 	}
@@ -588,72 +604,210 @@ bool SimpleKafka1C::deleteConsumerGroup(const variant_t& brokers, const variant_
 		return false;
 	}
 
-	// Используем DeleteConsumerGroupOffsets для удаления офсетов группы
-	// Если нужно удалить саму группу, она должна быть неактивной (без потребителей)
-	rd_kafka_DeleteConsumerGroupOffsets_t* del_groups[1];
-	del_groups[0] = rd_kafka_DeleteConsumerGroupOffsets_new(tGroupId.c_str(), NULL);
+	// Удаляем группу целиком через DeleteGroups (DeleteConsumerGroups в Java-клиенте).
+	// rd_kafka_DeleteConsumerGroupOffsets_new() здесь применять нельзя: он требует
+	// непустой список партиций (rd_assert(partitions) в rdkafka_admin.c) и при NULL
+	// аварийно завершает процесс. Группа должна быть неактивной (без участников).
+	rd_kafka_DeleteGroup_t* del_groups[1];
+	del_groups[0] = rd_kafka_DeleteGroup_new(tGroupId.c_str());
 
 	// опции для операции
-	rd_kafka_AdminOptions_t* options = rd_kafka_AdminOptions_new(admin.get(), RD_KAFKA_ADMIN_OP_DELETECONSUMERGROUPOFFSETS);
+	rd_kafka_AdminOptions_t* options = rd_kafka_AdminOptions_new(admin.get(), RD_KAFKA_ADMIN_OP_DELETEGROUPS);
 	if (rd_kafka_AdminOptions_set_request_timeout(options, 10000, errstr, sizeof(errstr)) != RD_KAFKA_RESP_ERR_NO_ERROR)
 	{
 		msg_err = errstr;
-		rd_kafka_DeleteConsumerGroupOffsets_destroy(del_groups[0]);
+		rd_kafka_DeleteGroup_destroy(del_groups[0]);
 		rd_kafka_AdminOptions_destroy(options);
 		return false;
 	}
 
 	// выполняем операцию удаления
-	rd_kafka_DeleteConsumerGroupOffsets(admin.get(), del_groups, 1, options, admin.queue());
+	rd_kafka_DeleteGroups(admin.get(), del_groups, 1, options, admin.queue());
 
 	// ожидаем результат
-	rd_kafka_event_t* rkev = rd_kafka_queue_poll(admin.queue(), 12000);
+	rd_kafka_event_t* rkev = admin.pollResult(12000);
 
 	// освобождаем ресурсы
-	rd_kafka_DeleteConsumerGroupOffsets_destroy(del_groups[0]);
+	rd_kafka_DeleteGroup_destroy(del_groups[0]);
 	rd_kafka_AdminOptions_destroy(options);
 
 	if (!rkev)
 	{
-		msg_err = "Timeout while deleting consumer group";
+		msg_err = admin.describeFailure("Timeout while deleting consumer group");
 		return false;
 	}
 
 	if (rd_kafka_event_error(rkev))
 	{
-		msg_err = rd_kafka_event_error_string(rkev);
+		msg_err = admin.describeFailure(rd_kafka_event_error_string(rkev));
 		rd_kafka_event_destroy(rkev);
 		return false;
 	}
 
+	// разбираем результат по группе
+	bool success = false;
+	const rd_kafka_DeleteGroups_result_t* res = rd_kafka_event_DeleteGroups_result(rkev);
+	if (!res)
+	{
+		msg_err = "Unexpected result type for DeleteGroups";
+	}
+	else
+	{
+		size_t res_cnt = 0;
+		const rd_kafka_group_result_t** gres = rd_kafka_DeleteGroups_result_groups(res, &res_cnt);
+
+		if (res_cnt == 0 || !gres || !gres[0])
+		{
+			msg_err = "Empty result for DeleteGroups";
+		}
+		else
+		{
+			const rd_kafka_error_t* gerr = rd_kafka_group_result_error(gres[0]);
+			if (gerr && rd_kafka_error_code(gerr) != RD_KAFKA_RESP_ERR_NO_ERROR)
+			{
+				const char* errmsg = rd_kafka_error_string(gerr);
+				msg_err = errmsg ? errmsg : "Unknown error while deleting consumer group";
+			}
+			else
+			{
+				success = true;
+			}
+		}
+	}
+
 	rd_kafka_event_destroy(rkev);
 
-	return true;
+	return success;
 }
 
+// FORK: reset-offsets-by-number — docs/FORK_DIVERGENCE.md#reset-offsets-by-number
+// A number in ResetConsumerGroupOffsets is an offset, as in 1.9.x (upstream 1.9.4 made it a timestamp under the same
+// name, which would silently move existing callers). Reset by time is a separate method.
 bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const variant_t& groupId,
                                                const variant_t& topicName, const variant_t& resetTo)
+{
+	return resetGroupOffsets(brokers, groupId, topicName, resetTo, false);
+}
+
+bool SimpleKafka1C::resetConsumerGroupOffsetsToTimestamp(const variant_t& brokers, const variant_t& groupId,
+                                                         const variant_t& topicName, const variant_t& timestamp)
+{
+	return resetGroupOffsets(brokers, groupId, topicName, timestamp, true);
+}
+
+bool SimpleKafka1C::resetGroupOffsets(const variant_t& brokers, const variant_t& groupId,
+                                      const variant_t& topicName, const variant_t& resetTo, bool timestampMode)
 {
 	if (!hConsumer)
 	{
 		msg_err = "Consumer not initialized. Call InitializeConsumer first.";
 		return false;
 	}
+	if (consumerEvents.failedFatal())  // R8: known SSL/auth failure, do not wait
+	{
+		msg_err = consumerEvents.describe("", "");
+		return false;
+	}
 
 	try
 	{
 		std::string tTopicName = std::get<std::string>(topicName);
-		std::string tResetTo = std::get<std::string>(resetTo);
+		std::string tGroupId = std::get<std::string>(groupId);
+		std::string tBrokers;
+		if (std::holds_alternative<std::string>(brokers))
+			tBrokers = std::get<std::string>(brokers);
+
+		// A number (or a numeric string) is a timestamp in milliseconds in timestampMode, otherwise an absolute
+		// offset; 'earliest' and 'latest' are accepted only without timestampMode.
+		std::string tResetTo;
+		int64_t tValue = 0;
+		bool numeric = false;
+		const char* what = timestampMode ? "timestamp" : "resetTo";
+
+		if (std::holds_alternative<std::string>(resetTo))
+		{
+			tResetTo = std::get<std::string>(resetTo);
+			if (timestampMode || (tResetTo != "earliest" && tResetTo != "latest"))
+			{
+				try
+				{
+					size_t parsedTo = 0;
+					tValue = std::stoll(tResetTo, &parsedTo);
+					if (parsedTo != tResetTo.size())
+						throw std::invalid_argument("trailing characters");
+				}
+				catch (...)
+				{
+					msg_err = timestampMode
+						? "Invalid timestamp value. Use a number of milliseconds since epoch"
+						: "Invalid resetTo value. Use 'earliest', 'latest', or an offset";
+					return false;
+				}
+				numeric = true;
+			}
+		}
+		else
+		{
+			std::string convErr;
+			const bool ok = timestampMode ? variantToTimestampMs(resetTo, tValue, convErr)
+			                              : variantToInt64(resetTo, tValue, convErr);
+			if (!ok)
+			{
+				msg_err = std::string("resetConsumerGroupOffsets: ") + what + " - " + convErr;
+				return false;
+			}
+			numeric = true;
+		}
+
+		if (numeric && tValue < 0)
+		{
+			msg_err = timestampMode ? "Timestamp must be a non-negative number of milliseconds since epoch"
+			                        : "Offset must be a non-negative number";
+			return false;
+		}
+		const bool byTimestamp = timestampMode;
+		const int64_t tTimestamp = tValue;
+
+		// Argument validation
+		if (!tBrokers.empty() && !isValidBrokerList(tBrokers, msg_err))
+			return false;
+		if (!isValidConsumerGroupId(tGroupId, msg_err))
+			return false;
+		if (!isValidTopicName(tTopicName, msg_err))
+			return false;
+
+		// The offsets are committed by the initialized consumer, so only its own
+		// group can be reset.
+		const std::string configuredGroup = getSettingValue("group.id");
+		if (!configuredGroup.empty() && configuredGroup != tGroupId)
+		{
+			msg_err = "Consumer group mismatch: the offsets are committed by the initialized consumer, whose group.id is '"
+				+ configuredGroup + "', not '" + tGroupId
+				+ "'. Set group.id via SetParameter before InitializeConsumer.";
+			return false;
+		}
+
+		const int timeout = adminOperationTimeout;
 
 		// Получаем метаданные топика для определения количества партиций
-		RdKafka::Metadata* metadata = nullptr;
-		RdKafka::ErrorCode err = hConsumer->metadata(false, nullptr, &metadata, 5000);
+		std::string handleErr;
+		std::unique_ptr<RdKafka::Topic> topicHandle(RdKafka::Topic::create(hConsumer, tTopicName, nullptr, handleErr));
+		if (!topicHandle)
+		{
+			msg_err = "Topic handle creation error: " + handleErr;
+			return false;
+		}
+
+		RdKafka::Metadata* rawMetadata = nullptr;
+		RdKafka::ErrorCode err = hConsumer->metadata(false, topicHandle.get(), &rawMetadata, timeout);
 
 		if (err != RdKafka::ERR_NO_ERROR)
 		{
-			msg_err = RdKafka::err2str(err);
+			msg_err = consumerEvents.describe("", RdKafka::err2str(err));
 			return false;
 		}
+
+		std::unique_ptr<RdKafka::Metadata> metadata(rawMetadata);
 
 		// Находим топик в метаданных
 		const RdKafka::Metadata::TopicMetadataVector* topics = metadata->topics();
@@ -663,12 +817,15 @@ bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const va
 		{
 			if ((*it)->topic() == tTopicName)
 			{
+				if ((*it)->err() != RdKafka::ERR_NO_ERROR)
+				{
+					msg_err = RdKafka::err2str((*it)->err());
+					return false;
+				}
 				partition_cnt = static_cast<int>((*it)->partitions()->size());
 				break;
 			}
 		}
-
-		delete metadata;
 
 		if (partition_cnt == 0)
 		{
@@ -677,46 +834,85 @@ bool SimpleKafka1C::resetConsumerGroupOffsets(const variant_t& brokers, const va
 		}
 
 		// Создаем список партиций для сброса офсетов
+		std::vector<std::unique_ptr<RdKafka::TopicPartition>> owned;
 		std::vector<RdKafka::TopicPartition*> partitions;
+
+		owned.reserve(partition_cnt);
+		partitions.reserve(partition_cnt);
 
 		for (int i = 0; i < partition_cnt; i++)
 		{
-			int64_t offset;
+			owned.emplace_back(RdKafka::TopicPartition::create(tTopicName, i));
+			partitions.push_back(owned.back().get());
+		}
 
-			if (tResetTo == "earliest")
+		if (byTimestamp)
+		{
+			// offsetsForTimes takes the timestamp in the offset field on input and
+			// returns there the first offset with a timestamp at or after it
+			for (auto* tp : partitions)
+				tp->set_offset(tTimestamp);
+
+			err = hConsumer->offsetsForTimes(partitions, timeout);
+
+			if (err != RdKafka::ERR_NO_ERROR)
 			{
-				offset = RdKafka::Topic::OFFSET_BEGINNING;
+				msg_err = consumerEvents.describe("", RdKafka::err2str(err));
+				return false;
 			}
-			else if (tResetTo == "latest")
+
+			for (auto* tp : partitions)
 			{
-				offset = RdKafka::Topic::OFFSET_END;
-			}
-			else
-			{
-				// Пытаемся преобразовать в timestamp
-				try
+				if (tp->err() != RdKafka::ERR_NO_ERROR)
 				{
-					offset = std::stoll(tResetTo);
-				}
-				catch (...)
-				{
-					msg_err = "Invalid resetTo value. Use 'earliest', 'latest', or timestamp";
+					msg_err = "Partition " + std::to_string(tp->partition()) + ": " + RdKafka::err2str(tp->err());
 					return false;
 				}
-			}
 
-			RdKafka::TopicPartition* tp = RdKafka::TopicPartition::create(tTopicName, i, offset);
-			partitions.push_back(tp);
+				if (tp->offset() < 0)
+				{
+					// No message at or after the timestamp: fall back to the end of the
+					// partition, the same way kafka-consumer-groups --to-datetime does
+					int64_t low = 0, high = 0;
+					err = hConsumer->query_watermark_offsets(tTopicName, tp->partition(), &low, &high, timeout);
+
+					if (err != RdKafka::ERR_NO_ERROR)
+					{
+						msg_err = consumerEvents.describe("", "Partition " + std::to_string(tp->partition()) + ": " + RdKafka::err2str(err));
+						return false;
+					}
+
+					tp->set_offset(high);
+				}
+			}
+		}
+		else if (numeric)
+		{
+			for (auto* tp : partitions)
+				tp->set_offset(tValue);  // the same offset in every partition, as in 1.9.x
+		}
+		else
+		{
+			// commitSync needs absolute offsets: it skips the logical OFFSET_BEGINNING
+			// and OFFSET_END and returns ERR__NO_OFFSET, so the real partition bounds
+			// are queried from the broker
+			for (auto* tp : partitions)
+			{
+				int64_t low = 0, high = 0;
+				err = hConsumer->query_watermark_offsets(tTopicName, tp->partition(), &low, &high, timeout);
+
+				if (err != RdKafka::ERR_NO_ERROR)
+				{
+					msg_err = consumerEvents.describe("", "Partition " + std::to_string(tp->partition()) + ": " + RdKafka::err2str(err));
+					return false;
+				}
+
+				tp->set_offset(tResetTo == "earliest" ? low : high);
+			}
 		}
 
 		// Фиксируем офсеты
 		err = hConsumer->commitSync(partitions);
-
-		// Освобождаем память
-		for (auto* tp : partitions)
-		{
-			delete tp;
-		}
 
 		if (err != RdKafka::ERR_NO_ERROR)
 		{
@@ -812,12 +1008,36 @@ bool SimpleKafka1C::seekToTimestamp(const variant_t& topicName, const variant_t&
 		msg_err = "Consumer not initialized. Call InitializeConsumer first.";
 		return false;
 	}
+	if (consumerEvents.failedFatal())  // R8: known SSL/auth failure, do not wait
+	{
+		msg_err = consumerEvents.describe("", "");
+		return false;
+	}
 
 	try
 	{
 		std::string tTopicName = std::get<std::string>(topicName);
 		int32_t tPartition = std::get<int32_t>(partition);
-		int64_t tTimestamp = std::get<int32_t>(timestamp); // timestamp в миллисекундах
+
+		// Timestamps are milliseconds since epoch and do not fit into int32.
+		// A String always survives the transfer from 1C intact, a Number only
+		// while the platform marshals it as VTYPE_R8 - see variantToTimestampMs().
+		int64_t tTimestamp = 0;
+		std::string convErr;
+		if (!variantToTimestampMs(timestamp, tTimestamp, convErr))
+		{
+			msg_err = "seekToTimestamp: timestamp - " + convErr;
+			return false;
+		}
+
+		if (!isValidTopicName(tTopicName, msg_err))
+			return false;
+
+		if (tPartition < 0)
+		{
+			msg_err = "Partition number must be non-negative";
+			return false;
+		}
 
 		// Создаем TopicPartition для поиска по timestamp
 		std::unique_ptr<RdKafka::TopicPartition> tp(RdKafka::TopicPartition::create(tTopicName, tPartition));
@@ -832,7 +1052,14 @@ bool SimpleKafka1C::seekToTimestamp(const variant_t& topicName, const variant_t&
 
 		if (err != RdKafka::ERR_NO_ERROR)
 		{
-			msg_err = RdKafka::err2str(err);
+			msg_err = consumerEvents.describe("", RdKafka::err2str(err));
+			return false;
+		}
+
+		// offsetsForTimes reports part of the errors per partition
+		if (tp->err() != RdKafka::ERR_NO_ERROR)
+		{
+			msg_err = RdKafka::err2str(tp->err());
 			return false;
 		}
 
@@ -841,7 +1068,7 @@ bool SimpleKafka1C::seekToTimestamp(const variant_t& topicName, const variant_t&
 
 		if (foundOffset < 0)
 		{
-			msg_err = "No offset found for the specified timestamp";
+			msg_err = "No offset found for the specified timestamp: the partition has no message with a timestamp at or after the given one";
 			return false;
 		}
 
@@ -867,6 +1094,11 @@ bool SimpleKafka1C::seekToTimestamp(const variant_t& topicName, const variant_t&
 
 bool SimpleKafka1C::assign(const variant_t& jsonTopicPartitions)
 {
+	if (pushConsumerActive())
+	{
+		return false;
+	}
+
 	if (!hConsumer)
 	{
 		msg_err = "Consumer not initialized. Call InitializeConsumer first.";
@@ -1010,6 +1242,11 @@ std::string SimpleKafka1C::getAssignment()
 
 bool SimpleKafka1C::unassign()
 {
+	if (pushConsumerActive())
+	{
+		return false;
+	}
+
 	if (!hConsumer)
 	{
 		msg_err = "Consumer not initialized. Call InitializeConsumer first.";
@@ -1068,18 +1305,18 @@ std::string SimpleKafka1C::getConsumerGroupList(const variant_t& brokers, const 
 
 	rd_kafka_ListConsumerGroups(admin.get(), options, admin.queue());
 
-	rd_kafka_event_t* rkev = rd_kafka_queue_poll(admin.queue(), tTimeout + 2000);
+	rd_kafka_event_t* rkev = admin.pollResult(tTimeout + 2000);
 
 	if (!rkev)
 	{
-		msg_err = "Timeout while listing consumer groups";
+		msg_err = admin.describeFailure("Timeout while listing consumer groups");
 		rd_kafka_AdminOptions_destroy(options);
 		return result;
 	}
 
 	if (rd_kafka_event_error(rkev))
 	{
-		msg_err = rd_kafka_event_error_string(rkev);
+		msg_err = admin.describeFailure(rd_kafka_event_error_string(rkev));
 		rd_kafka_event_destroy(rkev);
 		rd_kafka_AdminOptions_destroy(options);
 		return result;
@@ -1167,18 +1404,18 @@ std::string SimpleKafka1C::describeConsumerGroup(const variant_t& brokers, const
 
 	rd_kafka_DescribeConsumerGroups(admin.get(), groups, 1, options, admin.queue());
 
-	rd_kafka_event_t* rkev = rd_kafka_queue_poll(admin.queue(), tTimeout + 2000);
+	rd_kafka_event_t* rkev = admin.pollResult(tTimeout + 2000);
 
 	if (!rkev)
 	{
-		msg_err = "Timeout while describing consumer group";
+		msg_err = admin.describeFailure("Timeout while describing consumer group");
 		rd_kafka_AdminOptions_destroy(options);
 		return result;
 	}
 
 	if (rd_kafka_event_error(rkev))
 	{
-		msg_err = rd_kafka_event_error_string(rkev);
+		msg_err = admin.describeFailure(rd_kafka_event_error_string(rkev));
 		rd_kafka_event_destroy(rkev);
 		rd_kafka_AdminOptions_destroy(options);
 		return result;

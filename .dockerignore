@@ -14,3 +14,8 @@ book
 *.bak
 cmake-build-release-ubuntu-20-dev
 cmake-build-release-visual-studio
+Серты
+avro-cpp-linux/
+docs/
+*.md
+!CMakeLists.txt

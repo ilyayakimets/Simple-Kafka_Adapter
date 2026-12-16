@@ -6,6 +6,42 @@
 
 **Что получается на выходе:** `SimpleKafka1C.dll` (Windows x64) и `libSimpleKafka1C.so` (Linux x64),
 упакованные вместе с `MANIFEST.XML` в zip — форму внешней компоненты для 1С.
+## Версия avro-cpp
+
+Нужна avro-cpp **1.12.1 или новее**. На более старых версиях (воспроизведено на 1.11.3)
+декодирование глубоко вложенной рекурсивной схемы падает: segfault либо
+`vector::_M_range_check`, в 1С — `Error decoding AVRO: vector::_M_range_check`. Поэтому
+`CMakeLists.txt` останавливает конфигурацию, если найдена версия ниже 1.12.1, и печатает
+найденную версию (`-- avro-cpp: 1.12.2`). Если у avro-cpp нет файла версии
+(`avro-cpp-config-version.cmake`, например при ручной сборке), выводится предупреждение.
+
+## librdkafka 2.16.0 через overlay-порт
+
+Компонента собирается с librdkafka **2.16.0**. Пока в vcpkg порт отстаёт (2.15.1), версия
+задаётся overlay-портом из каталога `vcpkg-overlay/librdkafka` этого репозитория. Команды
+выполнять из корня vcpkg: если запустить их из каталога порта, vcpkg примет его `vcpkg.json`
+за манифест.
+
+Новая установка:
+ ```
+vcpkg install "librdkafka[curl,ssl,zlib,zstd]:x64-windows-static" --overlay-ports=<путь к репозиторию>\vcpkg-overlay
+ ```
+
+Если librdkafka уже установлена из стандартного порта — обновление (без `--no-dry-run`
+команда только показывает план; в нём должна быть одна librdkafka):
+ ```
+vcpkg upgrade librdkafka:x64-windows-static --overlay-ports=<путь к репозиторию>\vcpkg-overlay
+vcpkg upgrade librdkafka:x64-windows-static --overlay-ports=<путь к репозиторию>\vcpkg-overlay --no-dry-run
+ ```
+
+Когда порт vcpkg догонит 2.16.0, overlay-порт можно удалить.
+
+Если после обновления пакетов vcpkg сборка падает с `missing and no known rule to make it`
+по пути к библиотеке (например, zlib 1.3.2 переименовал `zlib.lib` в `zs.lib`), в кеше CMake
+остался старый путь. Сбросить его: `cmake -U "ZLIB_*" out/build/x64-Release`.
+
+В файле CMakeLists.txt в 4-й строке указать путь до библиотек VCPKG, должен оканчиваться на /vcpkg/installed/x64-windows-static.
+Сборку можно выполнить в Visual Studio как CMake проект.
 
 **Соглашения**
 - `<...>` — подставить своё значение. Всё остальное копируется как есть.
@@ -47,6 +83,25 @@
 
 ```bat
 scripts\build_windows.bat
+Готовая контейнерная сборка под Astra Linux 1.8 (glibc 2.36, подходит и для Debian 12,
+Ubuntu 24.04) — [docker/astra18](../docker/astra18/README.md): `pwsh docker/astra18/build.ps1`.
+
+- Ставим пакеты Linux:
+ ```
+vcpkg install librdkafka --triplet  x64-linux-static
+vcpkg install protobuf --triplet x64-linux-static
+vcpkg install abseil --triplet x64-linux-static
+vcpkg install utf8-range --triplet x64-linux-static
+vcpkg install boost-property-tree --triplet  x64-linux-static
+vcpkg install boost-json --triplet  x64-linux-static
+vcpkg install snappy --triplet  x64-linux-static
+vcpkg install boost-filesystem --triplet  x64-linux-static
+vcpkg install boost-iostreams --triplet  x64-linux-static
+vcpkg install boost-program-options --triplet  x64-linux-static
+vcpkg install boost-crc --triplet  x64-linux-static
+vcpkg install boost-math --triplet  x64-linux-static
+vcpkg install boost-format --triplet  x64-linux-static
+vcpkg install boost-test --triplet  x64-linux-static
 ```
 
 Скрипт клонирует vcpkg в `C:\vcpkg` (если его там нет), ставит зависимости под триплет
@@ -123,7 +178,7 @@ cmake --build build -j"$(nproc)"
 
 ## 4. Самопроверки
 
-В `scripts/avro_selftest` лежат две автономные программы, повторяющие логику компоненты без 1С.
+В `scripts/avro_selftest` лежат автономные программы, повторяющие логику компоненты без 1С.
 
 ```bash
 cmake -B build/selftest -S scripts/avro_selftest -A x64 \
@@ -136,6 +191,7 @@ cmake --build build/selftest --config Release
 |---|---|---|
 | `avro_union_encode_test` | кодирование union: выбор ветки по узлу схемы, `null` не на первом месте, union с record-веткой, рекурсивные схемы | без аргументов, код возврата `0` = всё прошло |
 | `avro_selftest` | декодирование реальных сообщений указанной схемой | `avro_selftest <schema.json> <msg1.bin> [msg2.bin ...]` |
+| `avro_base64_hint_test` | tri-state `IsBase64` (`resolveBase64Input`): Auto повторяет прежнюю эвристику, ForceYes/ForceNo дают вызывающему явный контроль | без аргументов, код возврата `0` = всё прошло |
 
 ---
 
@@ -248,6 +304,14 @@ tar -zxvf avro-src-1.12.1.tar.gz
 # заменить avro/lang/c++/CMakeLists.txt файлом avro-cpp-linux/CMakeLists.txt из этого репозитория
 cd avro-src-1.12.1/lang/c++
 cmake -B . -S . -DCMAKE_TOOLCHAIN_FILE=<путь>/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-linux-static
+wget https://archive.apache.org/dist/avro/avro-1.12.1/avro-src-1.12.1.tar.gz
+tar -zxvf avro-src-1.12.1.tar.gz
+```
+Файл **avro/lang/c++/CMakeLists.txt** необходимо заменить файлом **avro-cpp-linux/CMakeLists.txt** данного проекта. 
+Сборка:
+ ```
+cd /home/source/avro-src-1.12.1/lang/c++
+cmake -B . -S . -DCMAKE_TOOLCHAIN_FILE=/home/source/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-linux-static
 make
 ```
 

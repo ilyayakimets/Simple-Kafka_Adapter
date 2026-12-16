@@ -5,3 +5,5 @@ GetClassObject
 DestroyObject
 GetClassNames
 SetPlatformCapabilities
+GetAttachType
+SimpleKafka1CBuild
