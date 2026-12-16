@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <codecvt>
+#include <cstdint>
 #include <cwctype>
 #include <locale>
 
@@ -224,21 +225,25 @@ bool Component::HasRetVal(const long method_num) {
 bool Component::CallAsProc(const long method_num, tVariant *params, const long array_size) {
 
     msg_err.clear();
+    const std::wstring &alias = methods_meta[method_num].alias;
+    bool ok = true;
     try {
         auto args = parseParams(params, array_size);
+        onMethodBegin(alias, args);
         methods_meta[method_num].call(args);
 #ifdef OUT_PARAMS
         storeParams(args, params);
 #endif
     } catch (const std::exception &e) {
         msg_err = e.what();
-        return false;
+        ok = false;
     } catch (...) {
         msg_err = UNKNOWN_EXCP;
-        return false;
+        ok = false;
     }
+    onMethodEnd(alias);
 
-    return true;
+    return ok;
 }
 
 bool Component::CallAsFunc(const long method_num, tVariant *ret_value, tVariant *params, const long array_size) {
@@ -249,28 +254,36 @@ bool Component::CallAsFunc(const long method_num, tVariant *ret_value, tVariant 
     }
     variant_t result;
     bool ex = false;
+    const std::wstring &alias = methods_meta[method_num].alias;
     try {
         auto args = parseParams(params, array_size);
+        onMethodBegin(alias, args);
         result = methods_meta[method_num].call(args);
 #ifdef OUT_PARAMS
         storeParams(args, params);
 #endif
     } catch (const std::exception &e) {
-        msg_err += " ";
-        msg_err += e.what();
+        msg_err = e.what();
         ex = true;
     } catch (...) {
-        msg_err += " ";
-        msg_err += UNKNOWN_EXCP;
+        msg_err = UNKNOWN_EXCP;
         ex = true;
     }
+    // Error value of the method's own type (docs/exceptionHandling.md);
+    // a variant_t method has no fixed type and stays undefined
     if (ex) {
-        if (methods_meta[method_num].returns_bool) {
+        const auto &meta = methods_meta[method_num];
+        if (meta.returns_bool) {
             result = false;
-        } else if (methods_meta[method_num].returns_int32_t) {
+        } else if (meta.returns_int32_t) {
             result = -1;
+        } else if (meta.returns_string) {
+            result = std::string();
+        } else if (meta.returns_double) {
+            result = -1.0;
         }
     }
+    onMethodEnd(alias);
     storeVariable(result, *ret_value);
 
     return true;
@@ -315,6 +328,20 @@ bool Component::ExternalEvent(const std::string &src, const std::string &msg, co
     return success;
 }
 
+bool Component::ExternalEventFromThread(const std::string &src, const std::string &msg, const std::string &data) {
+    std::u16string wSource = utf8ToUtf16Lenient(src);
+    std::u16string wMessage = utf8ToUtf16Lenient(msg);
+    std::u16string wData = utf8ToUtf16Lenient(data);
+
+    std::lock_guard<std::mutex> lock(external_event_mutex);
+    if (!connection) {
+        return false;
+    }
+    return connection->ExternalEvent(reinterpret_cast<WCHAR_T *>(wSource.data()),
+                                     reinterpret_cast<WCHAR_T *>(wMessage.data()),
+                                     reinterpret_cast<WCHAR_T *>(wData.data()));
+}
+
 bool Component::SetEventBufferDepth(long depth) {
     return connection->SetEventBufferDepth(depth);
 }
@@ -348,14 +375,52 @@ void Component::AddProperty(const std::wstring &alias, const std::wstring &alias
 
 }
 
+namespace {
+
+// Narrows a 64-bit integer coming from the platform to the variant_t alternative
+// that carries it without loss: int32_t while it fits, double otherwise.
+variant_t fromWideInteger(int64_t value) {
+    if (value >= INT32_MIN && value <= INT32_MAX)
+        return static_cast<int32_t>(value);
+
+    return static_cast<double>(value);
+}
+
+} // namespace
+
 variant_t Component::toStlVariant(tVariant src) {
     switch (src.vt) {
         case VTYPE_EMPTY:
             return UNDEFINED;
         case VTYPE_I4: //int32_t
             return src.lVal;
-        // case VTYPE_I8: //int64_t
-        //      return src.llVal;
+        // Wide integer types are kept as int32_t while they fit, so that the
+        // existing std::get<int32_t>() call sites keep working, and are widened
+        // to double otherwise: variant_t has no int64_t alternative, and double
+        // represents every integer exactly below 2^53 - far above any Kafka
+        // offset or millisecond timestamp.
+        case VTYPE_I8: //int64_t
+            return fromWideInteger(src.llVal);
+        case VTYPE_UI8: //uint64_t
+            if (src.ullVal > static_cast<uint64_t>(INT64_MAX))
+                return static_cast<double>(src.ullVal);
+            return fromWideInteger(static_cast<int64_t>(src.ullVal));
+        case VTYPE_UI4: //uint32_t
+            return fromWideInteger(static_cast<int64_t>(src.ulVal));
+        case VTYPE_INT: //int, depends on architecture
+            return fromWideInteger(static_cast<int64_t>(src.intVal));
+        case VTYPE_UINT: //unsigned int, depends on architecture
+            return fromWideInteger(static_cast<int64_t>(src.uintVal));
+        case VTYPE_I2: //int16_t
+            return static_cast<int32_t>(src.shortVal);
+        case VTYPE_UI2: //uint16_t
+            return static_cast<int32_t>(src.ushortVal);
+        case VTYPE_I1: //int8_t
+            return static_cast<int32_t>(src.i8Val);
+        case VTYPE_UI1: //uint8_t
+            return static_cast<int32_t>(src.ui8Val);
+        case VTYPE_R4: //float
+            return static_cast<double>(src.fltVal);
         case VTYPE_R8: //double
             return src.dblVal;
         case VTYPE_PWSTR: { //std::string
@@ -503,6 +568,68 @@ std::u16string Component::toUTF16String(std::string_view src) {
     // strings with embedded NULs and over-reads non-terminated string_views.
     return conv16.from_bytes(src.data(), src.data() + src.size());
 #endif
+}
+
+std::u16string Component::utf8ToUtf16Lenient(std::string_view src) {
+    static_assert(sizeof(WCHAR_T) == sizeof(char16_t), "WCHAR_T must be 2 bytes");
+
+    constexpr char16_t replacement = 0xFFFD;
+    std::u16string result;
+    result.reserve(src.size());
+
+    const auto *p = reinterpret_cast<const unsigned char *>(src.data());
+    const size_t n = src.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = p[i];
+        uint32_t cp = 0;
+        size_t len = 0;
+        uint32_t min_cp = 0;
+        if (c < 0x80) {
+            cp = c; len = 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            cp = c & 0x1F; len = 2; min_cp = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            cp = c & 0x0F; len = 3; min_cp = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            cp = c & 0x07; len = 4; min_cp = 0x10000;
+        } else {
+            result.push_back(replacement);
+            ++i;
+            continue;
+        }
+
+        if (i + len > n) {
+            result.push_back(replacement);
+            ++i;
+            continue;
+        }
+
+        bool valid = true;
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char cc = p[i + k];
+            if ((cc & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!valid || cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            result.push_back(replacement);
+            ++i;
+            continue;
+        }
+
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            result.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            result.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            result.push_back(static_cast<char16_t>(cp));
+        }
+        i += len;
+    }
+    return result;
 }
 
 std::u16string Component::toUTF16String(std::wstring_view src) {

@@ -1,5 +1,7 @@
 # Simple Kafka Connector 1C
 
+[![OpenYellow](https://img.shields.io/endpoint?url=https://openyellow.org/data/badges/2/609486812.json)](https://openyellow.org/grid?data=top&repo=609486812) [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/NuclearAPK/Simple-Kafka_Adapter)
+
 Внешняя компонента, адаптер к 1С, позволяющий писать, а так же получать сообщения из топиков Apache Kafka. 
 
 Компонента использует библиотеку [Librdkafka](https://github.com/confluentinc/librdkafka).
@@ -10,7 +12,9 @@
 
 Интеграция с Confluent Schema Registry для централизованного управления схемами данных.
 
-**Компонента разрабатывается при поддержке [denvic.tech](https://denvic.tech)**
+[Фоновое чтение (push-режим)](./docs/consumer.md#фоновое-чтение-push-режим): компонента читает сообщения в фоновом потоке и передаёт их пакетами во внешнее событие 1С, без опроса брокера из кода. [Пример формы](./docs/examples/push_consumer.md).
+
+Экспериментальная поддержка работы с очередями (share groups)
 
 ## Использование
 
@@ -25,6 +29,10 @@
 [Публикация сообщений](./docs/producer.md)
 
 [Чтение сообщений](./docs/consumer.md)
+
+[Фоновое чтение (push-режим) с доставкой сообщений внешними событиями](./docs/consumer.md#фоновое-чтение-push-режим)
+
+[Очереди (share groups, KIP-932) — экспериментально](./docs/queues.md)
 
 [Транзакции (Exactly-Once семантика)](./docs/transactions.md)
 
@@ -44,6 +52,8 @@
 
 [Обработка исключений](./docs/exceptionHandling.md)
 
+[Ошибки подключения: SSL, аутентификация, быстрый отказ](./docs/connection-errors.md)
+
 ## Готовые сборки под платформ (win/linux)
 
 Чтобы не мучаться с ручной сборкой dll и so, мы подготовили готовые [сборки](https://github.com/NuclearAPK/Simple-Kafka_Adapter/releases) для платформ win/linux x64
@@ -53,6 +63,38 @@
 Большинство кейсов, которые связаны с работой компоненты, решаются либо установкой нужных параметров либо периодическим перезапуском компоненты, если она работает продолжительное время.
 
 [Разбор кейсов](./docs/problems.md)
+
+## Скилл для ИИ-агентов
+
+Для разработки на 1С с помощью ИИ-агентов есть скилл
+[simple-kafka-1c-skill](https://github.com/NuclearAPK/simple-kafka-1c-skill). Он содержит
+правила работы с компонентой, индекс методов и документацию, поэтому модель не выдумывает
+методы и не нарушает типовые требования (изолированное подключение, проверка результата,
+передача меток времени Строкой).
+
+Скилл в стандартном формате Agent Skills (папка с `SKILL.md`) и работает не только в
+[Claude Code](https://claude.com/claude-code), но и в [Codex](https://developers.openai.com/codex/skills),
+[OpenCode](https://opencode.ai/docs/skills) и DeepSeek Harness (DSH).
+
+Установка в Claude Code:
+
+```text
+/plugin marketplace add NuclearAPK/simple-kafka-1c-skill
+/plugin install simple-kafka-1c@simple-kafka-1c
+```
+
+В Claude Code, Codex, OpenCode и DSH — скриптом из репозитория скилла:
+
+```powershell
+./scripts/install.ps1 -Target all     # или claude,codex,opencode,dsh
+```
+
+```sh
+scripts/install.sh all                # или claude | codex | opencode | dsh
+```
+
+Подробнее, в том числе установка в отдельный проект, — в
+[README скилла](https://github.com/NuclearAPK/simple-kafka-1c-skill#установка).
 
 ## Список изменений
 

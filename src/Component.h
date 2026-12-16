@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <variant>
 #include <vector>
@@ -94,6 +95,10 @@ protected:
 
     bool ExternalEvent(const std::string &src, const std::string &msg, const std::string &data);
 
+    // Thread-safe variant for worker threads: converts strings without shared static
+    // state and passes stack buffers instead of IMemoryManager allocations.
+    bool ExternalEventFromThread(const std::string &src, const std::string &msg, const std::string &data);
+
     bool SetEventBufferDepth(long depth);
 
     long GetEventBufferDepth();
@@ -108,6 +113,11 @@ protected:
     template<typename T, typename C, typename ... Ts>
     void AddMethod(const std::wstring &alias, const std::wstring &alias_ru, C *c, T(C::*f)(Ts ...),
                    std::map<long, variant_t> &&def_args = {});
+
+    // Called around every method call from 1C (alias = English method name). onMethodEnd
+    // runs after msg_err holds the call's error, including errors thrown as exceptions.
+    virtual void onMethodBegin(const std::wstring &alias, const std::vector<variant_t> &args) {}
+    virtual void onMethodEnd(const std::wstring &alias) {}
 
 private:
     static constexpr char UNKNOWN_EXCP[] = "Unknown unhandled exception";
@@ -128,6 +138,10 @@ private:
 
     static std::u16string toUTF16String(std::wstring_view src);
 
+    // Stateless UTF-8 -> UTF-16 decoder, safe to call from any thread.
+    // Invalid sequences are replaced with U+FFFD.
+    static std::u16string utf8ToUtf16Lenient(std::string_view src);
+
     void storeVariable(const std::string &src, tVariant &dst);
 
     void storeVariable(const std::string &src, WCHAR_T **dst);
@@ -147,6 +161,7 @@ private:
     std::u16string m_userLang;
     IAddInDefBase *connection;
     IMemoryManager *memory_manager;
+    std::mutex external_event_mutex;
     std::vector<PropertyMeta> properties_meta;
     std::vector<MethodMeta> methods_meta;
 
@@ -184,6 +199,8 @@ public:
     bool returns_value;
     bool returns_bool;
     bool returns_int32_t;
+    bool returns_string;
+    bool returns_double;
     std::map<long, variant_t> default_args;
     std::function<variant_t(std::vector<variant_t> &params)> call;
 };
@@ -199,8 +216,10 @@ void Component::AddMethod(const std::wstring &alias, const std::wstring &alias_r
 
     MethodMeta meta{alias, alias_ru, sizeof...(Ts), 
                     !std::is_same<T, void>::value, 
-                    !std::is_same<T, bool>::value, 
-                    !std::is_same<T, int32_t>::value, 
+                    std::is_same<T, bool>::value,
+                    std::is_same<T, int32_t>::value,
+                    std::is_same<T, std::string>::value,
+                    std::is_same<T, double>::value,
                     std::move(def_args),
                     [f, c](std::vector<variant_t> &params) -> variant_t {
                         auto args = refTupleGen(params, std::make_index_sequence<sizeof...(Ts)>());

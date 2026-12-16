@@ -7,13 +7,20 @@
 #include <avro/Stream.hh>
 #include <avro/LogicalType.hh>
 #include <curl/curl.h>
+#include <boost/json/fwd.hpp>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string_view>
+#include <thread>
 #include "Component.h"
+#include "connect_failure.h"
+#include "log_files.h"
+#include "service_log.h"
 
 #ifdef SIMPLEKAFKA_HAS_OPENSSL
 #include <openssl/provider.h>
@@ -25,13 +32,94 @@ struct RdKafkaConfDeleter {
 };
 using RdKafkaConfPtr = std::unique_ptr<RdKafka::Conf, RdKafkaConfDeleter>;
 
+// Records librdkafka error events of a short-lived service client into its
+// ConnectFailureState (specs/ssl-fail-fast.md, R2). Served by poll()/flush()/consume().
+class ServiceEventCb : public RdKafka::EventCb
+{
+public:
+	explicit ServiceEventCb(std::shared_ptr<connect_failure::ConnectFailureState> s,
+	                        std::shared_ptr<ServiceLog> l = nullptr)
+		: state(std::move(s)), log(std::move(l)) {}
+	void event_cb(RdKafka::Event& event) override
+	{
+		if (event.type() == RdKafka::Event::EVENT_ERROR)
+			state->record(static_cast<int>(event.err()), event.str(), event.fatal());
+		// specs/logging-76.md, R6: events of the service client go to the service log
+		if (log)
+			log->writeEvent(event);
+	}
+
+private:
+	std::shared_ptr<connect_failure::ConnectFailureState> state;
+	std::shared_ptr<ServiceLog> log;
+};
+
+// Event callback of a long-lived client (producer, consumer): records connection failures
+// of this client into its own state and forwards every event to the shared logging
+// callback (cl_event_cb), so logging and GetLastError behave as before.
+class TrackingEventCb : public RdKafka::EventCb
+{
+public:
+	RdKafka::EventCb* inner = nullptr;
+	std::shared_ptr<connect_failure::ConnectFailureState> state = std::make_shared<connect_failure::ConnectFailureState>();
+	connect_failure::HintContext hint;
+
+	void event_cb(RdKafka::Event& event) override
+	{
+		if (event.type() == RdKafka::Event::EVENT_ERROR)
+			state->record(static_cast<int>(event.err()), event.str(), event.fatal());
+		if (inner)
+			inner->event_cb(event);
+	}
+
+	// Prepares the callback for a new client instance (R8: state lives until re-init)
+	void reset(RdKafka::EventCb* innerCb, connect_failure::HintContext h)
+	{
+		inner = innerCb;
+		hint = std::move(h);
+		state->reset();
+	}
+
+	bool failedFatal() const { return state->hasFatal(); }
+	std::string describe(std::string_view operation, std::string_view baseError) const
+	{
+		return connect_failure::formatConnectError(operation, baseError, *state, hint);
+	}
+};
+
+// Temporary producer for metadata queries with fail-fast on SSL/auth errors.
+// Member order matters: the producer is destroyed before the callback it uses.
+struct MetadataClient
+{
+	std::shared_ptr<connect_failure::ConnectFailureState> state = std::make_shared<connect_failure::ConnectFailureState>();
+	std::unique_ptr<ServiceEventCb> eventCb;
+	std::unique_ptr<RdKafka::Producer> producer;
+	connect_failure::HintContext hint;
+
+	explicit operator bool() const { return producer != nullptr; }
+	RdKafka::Producer* operator->() const { return producer.get(); }
+	RdKafka::Producer* get() const { return producer.get(); }
+
+	// Sliced equivalents of the blocking producer calls (R6). On a fatal connection
+	// error they return RdKafka::ERR__SSL/ERR__AUTHENTICATION-like codes early.
+	RdKafka::ErrorCode metadata(bool allTopics, const RdKafka::Topic* topic, RdKafka::Metadata** out, int timeoutMs);
+	RdKafka::ErrorCode queryWatermarks(const std::string& topic, int32_t partition, int64_t* low, int64_t* high, int timeoutMs);
+
+	// R3/R5 text for msg_err
+	std::string describe(std::string_view operation, std::string_view baseError) const;
+};
+
 class SimpleKafka1C final : public Component
 {
 public:
-	static constexpr char Version[] = u8"1.9.3-fork.1";
+	static constexpr char Version[] = u8"1.10.4-fork.1";
 
 	SimpleKafka1C();
 	~SimpleKafka1C();
+
+	// 1C calls Done() before releasing the object; connection is invalid afterwards,
+	// so the push consumer thread must be stopped here.
+	void ADDIN_API Done() override;
 
 private:
 	static constexpr char EMPTYSTR[] = u8"";
@@ -136,7 +224,10 @@ private:
 		bool hasSettingKey(std::string_view key) const;
 		bool prepareSslRuntime(std::string& error);
 		bool applyKafkaSettings(RdKafka::Conf* conf, std::string& error, bool* statisticsOn = nullptr);
-		bool applyKafkaSettings(rd_kafka_conf_t* conf, std::string& error);
+		// skipKeys: settings not passed to librdkafka (their names are appended to skippedKeys)
+		bool applyKafkaSettings(rd_kafka_conf_t* conf, std::string& error,
+		                        const std::set<std::string>* skipKeys = nullptr,
+		                        std::vector<std::string>* skippedKeys = nullptr);
 		std::string enrichSslError(std::string_view baseError) const;
 
 		// Helper: parse "key1,val1;key2,val2" header string into RdKafka::Headers
@@ -147,15 +238,38 @@ private:
 		RdKafka::ErrorCode produceWithRetry(std::function<RdKafka::ErrorCode()> produceFn,
 		                                     std::ofstream& eventFile);
 
+		// Fail-fast helpers of the long-lived producer (specs/ssl-fail-fast.md)
+		RdKafka::ErrorCode flushSliced(int timeoutMs);
+		// Runs a transactional call in slices while it times out retriably
+		RdKafka::Error* transactionalCallSliced(int timeoutMs, const std::function<RdKafka::Error*(int)>& call);
+		std::string producerErrorText(std::string_view baseError) const;
+		// consume() in slices; stops early on an SSL/auth failure (check consumerEvents.failedFatal())
+		RdKafka::Message* consumeSliced(int timeoutMs);
+
+		// Service log of the current 1C call (specs/logging-76.md); a disabled log outside
+		// service methods or without LogDirectory. Never null.
+		std::shared_ptr<ServiceLog> currentServiceLog();
+
+		// Component hooks: begin/end lines of service methods in the service log (R6)
+		void onMethodBegin(const std::wstring& alias, const std::vector<variant_t>& args) override;
+		void onMethodEnd(const std::wstring& alias) override;
+
+		std::shared_ptr<ServiceLog> serviceLogCall;	// set for the duration of a service method
+
 		// Helper: create a temporary Producer for metadata/admin queries
-		std::unique_ptr<RdKafka::Producer> createMetadataClient(const std::string& brokers);
+		// extra: additional librdkafka properties of the temporary client
+		MetadataClient createMetadataClient(const std::string& brokers,
+		                                    const std::vector<std::pair<std::string, std::string>>& extra = {});
+
+		// Settings that influence connection error hints (specs/ssl-fail-fast.md, R4)
+		connect_failure::HintContext hintContext(const std::string& brokers) const;
 
 		// Helper: broker list from settings (bootstrap.servers / metadata.broker.list), empty if not configured
 		std::string getConfiguredBrokers() const;
 
 		// Helper: validate topic/partition existence and offset range via a temporary metadata client.
 		// Sets msg_err and returns false on validation failure.
-		bool checkReadingPosition(RdKafka::Producer* producer, const std::string& topic, int32_t partition, int64_t offset);
+		bool checkReadingPosition(MetadataClient& producer,const std::string& topic, int32_t partition, int64_t offset);
 
 		// Helper: common logic for produceWithWaitResult / produceAvroWithWaitResult / produceProtobufWithWaitResult
 		int32_t produceAndWaitResult(std::function<int32_t()> produceFn, const std::string& methodLogName);
@@ -205,10 +319,17 @@ private:
 	std::string consume();	// устарела. рекомендуется использовать getMessage + getMessageMetadata + getMessageData
 	bool getMessage();	// чтение с подтверждением
 	std::string consumeBatch(const variant_t &maxMessages, const variant_t &maxWaitMs, const variant_t &asBase64);	// пакетное чтение
+	// Serializes a consumed message to the ConsumeBatch JSON element. Thread-safe (no member state).
+	static boost::json::object messageToJson(RdKafka::Message& msg, bool asBase64);
+	// Shared by the regular and the share consumer so both produce the same JSON format
+	static boost::json::object messageToJson(const rd_kafka_message_t* msg, bool asBase64);
 	variant_t getMessageData(const variant_t &binaryResult);	// данные, как они есть в kafka
 	std::string getMessageKey();
 	std::string getMessageHeaders();
-	int32_t getMessageOffset();
+	// Returned as double: variant_t has no int64 alternative, and 1C receives
+	// VTYPE_R8 as a plain Number. Offsets are int64 in Kafka, so narrowing to
+	// int32 corrupted values above 2^31.
+	double getMessageOffset();
 	std::string getMessageTopicName();
 	int32_t getMessageBrokerID();
 	double getMessageTimestamp();
@@ -220,10 +341,98 @@ private:
 	bool setReadingPosition(const variant_t &topicName, const variant_t &offset, const variant_t &partition, const variant_t &brokers);
 	bool setReadingPositions(const variant_t& jsonTopicPartitions, const variant_t& brokers);
 	bool stopConsumer();
+	bool pauseConsumption(const variant_t& topicName, const variant_t& partition);
+	bool resumeConsumption(const variant_t& topicName, const variant_t& partition);
+	bool setConsumptionPaused(const std::string& topic, int32_t partition, bool pause);
 	bool setWaitingTimeout(const variant_t &timeout);
 	bool setProducerFlushTimeout(const variant_t &timeout);
 	bool setConsumerCloseTimeout(const variant_t &timeout);
 	bool setAdminOperationTimeout(const variant_t &timeout);
+
+	// push consumer: background thread delivers messages via ExternalEvent
+	struct PushConsumerState
+	{
+		std::thread worker;
+		std::atomic<bool> stopRequested{false};
+		std::atomic<bool> running{false};
+		std::mutex mtx;					// guards cv waits
+		std::condition_variable cv;		// wakes the worker on stop
+		int32_t maxMessages = 100;
+		int32_t maxWaitMs = 1000;
+		bool asBase64 = false;
+		// log settings snapshot: cl_event_cb fields may be rewritten by the 1C thread
+		std::string logDir;
+		std::string logFormat;
+		std::string clientId;
+	};
+	PushConsumerState pushState;
+
+	bool startPushConsumer(const variant_t& maxMessages, const variant_t& maxWaitMs, const variant_t& asBase64, const variant_t& bufferDepth);
+	bool stopPushConsumer();
+	bool isPushConsumerRunning();
+	void pushConsumerLoop();
+	// Returns true and sets msg_err if the push consumer owns the consumer.
+	bool pushConsumerActive();
+
+	// share consumer (KIP-932, Queues for Kafka): queue-style reading through a share group.
+	// librdkafka exposes it through the C API only, so it is independent of hConsumer.
+	struct AsyncErrorState;
+	struct ShareLogContext
+	{
+		// snapshot taken at init: log_cb/error_cb run on librdkafka threads
+		std::string logDir;
+		std::string logFormat;
+		std::string clientId;
+		unsigned pid = 0;
+		std::shared_ptr<AsyncErrorState> asyncError;
+		// SSL/auth failures of this share consumer (specs/ssl-fail-fast.md)
+		connect_failure::ConnectFailureState connState;
+		connect_failure::HintContext hint;
+
+		void openLog(std::ofstream& file) const;
+
+		// librdkafka callbacks; the context is the rd_kafka opaque
+		static void logCallback(const rd_kafka_t* rk, int level, const char* fac, const char* buf);
+		static void errorCallback(rd_kafka_t* rk, int err, const char* reason, void* opaque);
+	};
+
+	// Record of the last batch. ack: 0 - not acknowledged yet, RD_KAFKA_SHARE_ACKNOWLEDGE_TYPE_*
+	// - acknowledged by the application, SHARE_ACK_AUTO - record-level error, librdkafka
+	// acknowledges it itself.
+	static constexpr int SHARE_ACK_AUTO = -1;
+	struct ShareHeldRecord
+	{
+		const rd_kafka_message_t* msg = nullptr;
+		int ack = 0;
+	};
+
+	struct ShareConsumerState
+	{
+		rd_kafka_share_t* handle = nullptr;
+		std::shared_ptr<ShareLogContext> log;	// rd_kafka opaque; outlives the handle
+		std::mutex mtx;							// serializes share consumer API calls
+		// The last batch is held until the next read or stop: records are acknowledged
+		// by topic, partition and offset through their rd_kafka_message_t
+		rd_kafka_messages_t* batch = nullptr;
+		std::vector<ShareHeldRecord> records;
+	};
+	ShareConsumerState shareState;
+
+	bool initShareConsumer(const variant_t& brokers, const variant_t& groupId);
+	bool shareSubscribe(const variant_t& topics);
+	bool shareUnsubscribe();
+	std::string shareReadBatch(const variant_t& maxWaitMs, const variant_t& asBase64, const variant_t& releaseUnacked);
+	bool shareAcknowledge(const variant_t& topic, const variant_t& partition, const variant_t& offset, const variant_t& ackType);
+	bool shareAcknowledgeBatch(const variant_t& acksJson);
+	bool shareCommit(const variant_t& timeoutMs);
+	// marks one record of the held batch; caller holds shareState.mtx
+	bool acknowledgeShareRecordLocked(const std::string& topic, int32_t partition, int64_t offset,
+		const std::string& ackType, std::string& error);
+	bool stopShareConsumer();
+	// destroys the held batch; caller holds shareState.mtx
+	void dropShareBatchLocked();
+	// close + destroy; caller holds shareState.mtx
+	bool closeShareConsumerLocked();
 
 	// consumer assignment (manual partition assignment)
 	bool assign(const variant_t& jsonTopicPartitions);
@@ -231,12 +440,13 @@ private:
 	bool unassign();
 
 	// admin
-	std::string getListOfTopics(const variant_t& brokers);
+	std::string getListOfTopics(const variant_t& brokers, const variant_t& timeout);
 	std::string getTopicMetadata(const variant_t& brokers, const variant_t& topicName, const variant_t& timeout);
 	std::string getConsumerCurrentGroupOffset(const variant_t& times, const variant_t& timeout);
 	std::string getConsumerGroupOffsets(const variant_t& brokers, const variant_t& times, const variant_t& timeout);
 	bool createTopic(const variant_t& brokers, const variant_t& topicName, const variant_t& partition, const variant_t& replication_factor);
 	bool deleteTopic(const variant_t& brokers, const variant_t& topicName);
+	bool createPartitions(const variant_t& brokers, const variant_t& topicName, const variant_t& partitionCount, const variant_t& timeout);
 	bool deleteRecords(const variant_t& brokers, const variant_t& topicName, const variant_t& partitionsJson, const variant_t& timeout);
 	std::string getTopicConfig(const variant_t& brokers, const variant_t& topicName, const variant_t& timeout);
 	bool setTopicConfig(const variant_t& brokers, const variant_t& topicName, const variant_t& configJson, const variant_t& timeout);
@@ -333,11 +543,27 @@ private:
 		rd_kafka_queue_t* queue() const { return rkqu; }
 		const std::string& error() const { return errstr_msg; }
 
+		// Sliced waits with fail-fast on SSL/auth errors (specs/ssl-fail-fast.md, R6).
+		// pollResult returns nullptr on timeout or on a fatal connection error.
+		rd_kafka_event_t* pollResult(int timeoutMs);
+		rd_kafka_event_t* pollResult(rd_kafka_queue_t* queue, int timeoutMs);
+		rd_kafka_resp_err_t metadata(int allTopics, rd_kafka_topic_t* topic,
+		                             const rd_kafka_metadata_t** out, int timeoutMs);
+		rd_kafka_resp_err_t queryWatermarks(const char* topic, int32_t partition,
+		                                    int64_t* low, int64_t* high, int timeoutMs);
+		bool failedFatal() const { return state->hasFatal(); }
+		// R3/R5 text for msg_err: the fatal error with a hint, or baseError + last async error
+		std::string describeFailure(std::string_view baseError) const;
+
 		private:
 			SimpleKafka1C* owner = nullptr;
 			rd_kafka_t* rk = nullptr;
 			rd_kafka_queue_t* rkqu = nullptr;
 			std::string errstr_msg;
+			std::shared_ptr<connect_failure::ConnectFailureState> state = std::make_shared<connect_failure::ConnectFailureState>();
+			connect_failure::HintContext hint;
+			// opaque of rk: destroyed after rk (rk is released in the destructor body)
+			ServiceCallbackContext callbacks;
 		};
 
 	// Потокобезопасный слот для последней АСИНХРОННОЙ ошибки librdkafka.
@@ -391,10 +617,18 @@ private:
 		// деструктор компоненты) и фоновый поток librdkafka (rebalance_cb). Без защиты
 		// возможны гонка на векторе и двойное освобождение TopicPartition.
 		std::mutex offsetsMtx;
+		// Partitions paused by PauseConsumption (topic, partition), also guarded by offsetsMtx.
+		// Re-paused after every assignment, so the pause survives a rebalance.
+		std::set<std::pair<std::string, int32_t>> paused;
+		// Log file settings and async error slot of the owner (errors of assign/unassign)
+		const clEventCb* events = nullptr;
 
 		void rebalance_cb(RdKafka::KafkaConsumer* consumer,
 			RdKafka::ErrorCode err,
 			std::vector<RdKafka::TopicPartition *> &partitions);
+
+	private:
+		void reportError(const std::string& error) const;
 	};
 
 		std::vector<KafkaSettings> settings;
@@ -406,6 +640,9 @@ private:
 #endif
 
 		clEventCb cl_event_cb;
+		// Per-client wrappers around cl_event_cb tracking SSL/auth failures (specs/ssl-fail-fast.md)
+		TrackingEventCb producerEvents;
+		TrackingEventCb consumerEvents;
 	clDeliveryReportCb cl_dr_cb;
 	clRebalanceCb cl_rebalance_cb;
 };
