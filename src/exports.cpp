@@ -51,7 +51,7 @@ long localDestroyObject(IComponentBase **pInterface);
 // (template unpacked to Temp under a new name) and never unloads it. Each copy that starts librdkafka/OpenSSL takes
 // its own TLS slots, and the process has 1088: after a few hundred sessions a new connection fails
 // (SSL_CTX_new failed / "object not created"). So every later copy of the SAME build hands object creation
-// to the first copy and never starts anything itself (measured on the V8KafkaClient twin: ~155 -> ~2000 sessions).
+// to the first copy and never starts anything itself (measured on a Native add-in with librdkafka: ~155 -> ~2000 sessions).
 namespace {
 using GetClassObjectFn = long (*)(const WCHAR_T *, IComponentBase **);
 using DestroyObjectFn = long (*)(IComponentBase **);
